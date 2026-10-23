@@ -32,12 +32,10 @@
     "day_pass": { "price": 2, "label": "Day Pass" },
     "message_pack": { "price": 5, "voice_messages": 500, "label": "+500 Voice msgs" }
   },
-  "stripeLinks": {
-    "day_pass": "https://buy.stripe.com/daypass",
-    "message_pack": "https://buy.stripe.com/messagepack",
-    "upgrade_pro": "https://buy.stripe.com/pro",
-    "upgrade_degen": "https://buy.stripe.com/degen"
-  },
+  "paymentsWired": false,
+  "stripeLinks": {},
+  "notePayments": "Stripe not connected — UI must not open checkout or grant paid addons until paymentsWired is true and real Payment Links are set.",
+
   "cosmeticCoins": [
     { "id": "c500",  "coins": 500,  "price": 4.99 },
     { "id": "c1200", "coins": 1200, "price": 9.99 },

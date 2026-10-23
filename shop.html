@@ -91,6 +91,7 @@
   <div id="top">
     <div>
       <div class="title">🛍️ Dress-Up Shop</div>
+      <div class="sub">Cosmetics · coin packs are test grants until Stripe is live</div>
       <div class="sub" id="shop-sub">Pick a character, then buy & wear looks for her</div>
     </div>
     <div style="display:flex;align-items:center;"><span id="coins">0 🪙</span><span id="close">✕</span></div>
@@ -103,7 +104,7 @@
   </div>
   <div id="grid"></div>
   <div id="packs">
-    <div class="ptitle">Need coins? 🪙</div>
+    <div class="ptitle">Need coins? 🪙 <span style="color:var(--warn,#f59e0b);font-weight:700;">TEST / FREE GRANT</span></div>
     <div id="pack-row"></div>
   </div>
   <div id="toast"></div>
@@ -214,15 +215,18 @@
   async function loadPacks() {
     const packs = await ipcRenderer.invoke('coin-packs').catch(() => [])
     document.getElementById('pack-row').innerHTML = packs.map(p =>
-      `<div class="pack" data-pack="${p.id}"><div class="c">${p.coins} 🪙</div><div class="p">$${p.usd}</div>${p.bonus ? `<div class="b">${p.bonus}</div>` : ''}</div>`
+      `<div class="pack" data-pack="${p.id}"><div class="c">${p.coins} 🪙</div><div class="p">$${p.usd} <span style="font-size:9px;opacity:.7;">test</span></div>${p.bonus ? `<div class="b">${p.bonus}</div>` : ''}</div>`
     ).join('')
     document.querySelectorAll('[data-pack]').forEach(b => b.onclick = async () => {
       const r = await ipcRenderer.invoke('buy-coins', { packId: b.dataset.pack }).catch(() => null)
       if (r?.success) {
-        toast(`+${r.granted} coins!` + (r.testMode ? ' (test)' : ''))
+        toast(`+${r.granted} coins!` + (r.testMode ? ' (test grant — not a real purchase)' : ''))
         DATA.coins = r.coins
         document.getElementById('coins').textContent = r.coins + ' 🪙'
+      } else if (r?.error === 'payments_not_wired') {
+        toast(r.message || 'Purchases coming soon')
       }
+      else toast(r?.error || 'Could not buy')
     })
   }
 

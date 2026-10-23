@@ -27,6 +27,19 @@ function getStripeLinks() {
   return loadPricing().stripeLinks || {};
 }
 
+/** True only when product intentionally enables checkout + paid grants. */
+function paymentsWired() {
+  const p = loadPricing();
+  if (p.paymentsWired === true) return true;
+  if (process.env.ASUKA_PAYMENTS_WIRED === '1') return true;
+  const links = p.stripeLinks || {};
+  // Placeholder stubs like buy.stripe.com/daypass must never count as live.
+  return Object.values(links).some((u) => {
+    const s = String(u || '');
+    return /^https:\/\/buy\.stripe\.com\/[A-Za-z0-9_-]{12,}/.test(s);
+  });
+}
+
 function getAddons() {
   return loadPricing().addons || {};
 }
@@ -38,13 +51,15 @@ function getCosmeticCoins() {
 /** Public payload for UI + /credits/config */
 function publicConfig() {
   const p = loadPricing();
+  const wired = paymentsWired();
   return {
     tiers: p.tiers,
     actionCosts: p.actionCosts,
     topupPacks: p.topupPacks,
     voiceTiers: p.voiceTiers,
     addons: p.addons,
-    stripeLinks: p.stripeLinks,
+    stripeLinks: wired ? (p.stripeLinks || {}) : {},
+    paymentsWired: wired,
     cosmeticCoins: p.cosmeticCoins,
     fairUseHardCeiling: p.fairUseHardCeiling,
     defaultChatModel: p.defaultChatModel,
@@ -57,6 +72,7 @@ module.exports = {
   loadPricing,
   getVoiceTiers,
   getStripeLinks,
+  paymentsWired,
   getAddons,
   getCosmeticCoins,
   publicConfig,

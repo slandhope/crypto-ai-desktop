@@ -38,12 +38,23 @@ function backendPost(path, body, getIdToken, opts = {}) {
       let out = '';
       res.on('data', c => out += c);
       res.on('end', () => {
+        const status = res.statusCode || 0;
+        const trimmed = (out || '').trim();
+        const looksHtml = /^<!DOCTYPE|^<html/i.test(trimmed);
         try {
-          const j = out ? JSON.parse(out) : {};
-          if (res.statusCode === 402) return reject(Object.assign(new Error(j.message || 'Out of credits'), { code: 'INSUFFICIENT_CREDITS', balance: j.balance }));
-          if (res.statusCode >= 400) return reject(new Error(j.detail || j.error || ('HTTP ' + res.statusCode)));
+          if (looksHtml) {
+            return reject(new Error(
+              `AI proxy returned HTML (HTTP ${status}) for ${path} — route may be down or not deployed. ` +
+              trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').slice(0, 80)
+            ));
+          }
+          const j = trimmed ? JSON.parse(trimmed) : {};
+          if (status === 402) return reject(Object.assign(new Error(j.message || 'Out of credits'), { code: 'INSUFFICIENT_CREDITS', balance: j.balance }));
+          if (status >= 400) return reject(new Error(j.detail || j.error || j.message || ('HTTP ' + status)));
           resolve(j);
-        } catch (e) { reject(new Error('bad proxy response: ' + out.slice(0, 100))); }
+        } catch (e) {
+          reject(new Error(`bad proxy response (HTTP ${status}) for ${path}: ` + trimmed.slice(0, 120)));
+        }
       });
     });
     req.on('error', reject);

@@ -254,6 +254,7 @@ ipcRenderer.on('walletconnect-connected', (e, snap) => {
     msg.textContent = `✓ Live session: ${(snap?.address||'').slice(0,6)}…${(snap?.address||'').slice(-4)}${snap?.peer ? ' · ' + snap.peer : ''}`
   }
   refreshConnStatus()
+  try { loadPage1() } catch (_) {}
 })
 ipcRenderer.on('walletconnect-error', (e, p) => {
   const msg = document.getElementById('conn-wmsg')
@@ -263,6 +264,7 @@ ipcRenderer.on('walletconnect-disconnected', () => {
   refreshConnStatus()
   const msg = document.getElementById('conn-wmsg')
   if (msg) { msg.style.color='var(--text2)'; msg.textContent='Wallet disconnected' }
+  try { loadPage1() } catch (_) {}
 })
 document.getElementById('conn-wsave')?.addEventListener('click', async () => {
   const msg = document.getElementById('conn-wmsg'); msg.style.color='var(--text2)'; msg.textContent='Linking…'
@@ -290,22 +292,101 @@ function p1invoke(channel, ms){
 // (scheduled from dashAppFinishBoot — DOMContentLoaded may have already fired)
 
 async function loadPage1() {
-  // Portfolio total + P&L from paper stats + spot balances
+  const money = (n) => {
+    if (n == null || !Number.isFinite(Number(n))) return '—'
+    return '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  }
+
+  // Separate balances: paper / testnet / WalletConnect / tracked
   try {
-    const stats = await p1invoke('get-paper-stats', 6000)
-    if (stats) {
-      const bal = Number(stats.balance ?? 0)
-      setEl('p1-total','textContent', '$' + bal.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}))
-      const tp = Number(stats.totalPnl ?? 0)
+    const b = await p1invoke('get-home-balances', 12000)
+    if (b?.paper) {
+      setEl('p1-total','textContent', money(b.paper.balance))
+      const tp = Number(b.paper.totalPnl || 0)
       const tpEl = document.getElementById('p1-totalpnl')
       if (tpEl) { tpEl.textContent = (tp>=0?'+':'') + '$' + tp.toFixed(0); tpEl.style.color = tp>=0?'var(--green)':'var(--red)' }
-      const dp = Number(stats.todayPnl ?? stats.dayPnl ?? stats.totalPnl ?? 0)
-      const dpEl = document.getElementById('p1-daypnl')
-      if (dpEl) { dpEl.textContent = (dp>=0?'▲ +':'▼ ') + '$' + Math.abs(dp).toFixed(2) + ' today'; dpEl.style.color = dp>=0?'var(--green)':'var(--red)' }
-      setEl('p1-winrate','textContent', (stats.winRate ?? 0) + '%')
-      setEl('p1-open','textContent', String(stats.openCount ?? stats.openTrades ?? stats.open ?? (stats.trades? stats.trades.filter(t=>!t.closed).length : 0)))
+      setEl('p1-daypnl','textContent', `Simulated · ${b.paper.open||0} open`)
+      const wr = (b.paper.wins + b.paper.losses) > 0
+        ? Math.round(b.paper.wins / (b.paper.wins + b.paper.losses) * 100)
+        : 0
+      setEl('p1-winrate','textContent', wr + '%')
+      setEl('p1-open','textContent', String(b.paper.open || 0))
     }
-  } catch(e) {}
+
+    const exCard = document.getElementById('p1-exchange-card')
+    const exBal = document.getElementById('p1-exchange-bal')
+    const exLine = document.getElementById('p1-exchange-line')
+    if (exCard) {
+      if (b?.exchange) {
+        exCard.style.display = 'block'
+        if (exBal) exBal.textContent = money(b.exchange.balance)
+        if (exLine) {
+          exLine.textContent = b.exchange.connected
+            ? `Futures wallet · uPnL ${(b.exchange.unrealizedPnl>=0?'+':'')}$${Number(b.exchange.unrealizedPnl||0).toFixed(2)} — not WalletConnect`
+            : (b.exchange.note || 'Testnet keys saved')
+        }
+      } else {
+        exCard.style.display = 'none'
+      }
+    }
+
+    const wBadge = document.getElementById('p1-wallet-badge')
+    const wBal = document.getElementById('p1-wallet-bal')
+    const wLine = document.getElementById('p1-wallet-line')
+    if (b?.wallet?.address) {
+      if (wBadge) {
+        wBadge.textContent = b.wallet.live ? 'LIVE' : 'LINKED'
+        wBadge.style.color = b.wallet.live ? 'var(--green)' : '#fbbf24'
+        wBadge.style.borderColor = b.wallet.live ? 'rgba(52,211,153,0.4)' : 'rgba(251,191,36,0.4)'
+      }
+      if (wBal) {
+        if (b.wallet.error === 'no_moralis_key') wBal.textContent = 'n/a'
+        else wBal.textContent = money(b.wallet.balance)
+      }
+      if (wLine) {
+        const short = `${(b.wallet.address||'').slice(0,6)}…${(b.wallet.address||'').slice(-4)}`
+        if (b.wallet.error === 'no_moralis_key') {
+          wLine.textContent = `${short} · add MORALIS_API_KEY to show USD`
+        } else {
+          wLine.textContent = `${b.wallet.live ? 'WalletConnect' : 'Saved address'} · ${short} · ${(b.wallet.chain||'').toUpperCase()}`
+        }
+      }
+      // Holdings prefer WC tokens when present
+      const el = document.getElementById('p1-holdings')
+      if (el && Array.isArray(b.wallet.tokens) && b.wallet.tokens.length) {
+        el.innerHTML = b.wallet.tokens.slice(0,10).map(t => {
+          const sym = (t.symbol || '?').toUpperCase()
+          const usd = Number(t.usdValue || 0)
+          return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border2);"><span style="font-weight:600;">${sym}</span><span style="font-family:'JetBrains Mono',monospace;color:var(--text2);">${usd?('$'+usd.toLocaleString('en-US',{maximumFractionDigits:2})):Number(t.balance||0).toPrecision(4)}</span></div>`
+        }).join('')
+      }
+    } else {
+      if (wBadge) { wBadge.textContent = 'OFF'; wBadge.style.color = 'var(--text3)'; wBadge.style.borderColor = 'var(--border)' }
+      if (wBal) wBal.textContent = '—'
+      if (wLine) wLine.textContent = 'Not connected — tap Connect'
+    }
+
+    const trEl = document.getElementById('p1-tracked-bals')
+    if (trEl) {
+      const tracked = b?.tracked || []
+      if (tracked.length) {
+        trEl.style.display = 'flex'
+        trEl.style.flexDirection = 'column'
+        trEl.style.gap = '8px'
+        trEl.innerHTML = tracked.map(t => `
+          <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg2);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <div style="font-size:11px;color:var(--text2);font-weight:600;">${t.label||'Tracked'} <span style="font-size:9px;opacity:.7;">TRACK</span></div>
+              <div style="font-size:15px;font-weight:800;font-family:'JetBrains Mono',monospace;">${money(t.balance)}</div>
+            </div>
+            <div style="font-size:10px;color:var(--text3);margin-top:4px;font-family:monospace;">${(t.address||'').slice(0,6)}…${(t.address||'').slice(-4)} · ${(t.chain||'').toUpperCase()}</div>
+          </div>`).join('')
+      } else {
+        trEl.style.display = 'none'
+        trEl.innerHTML = ''
+      }
+    }
+  } catch(e) { console.error('home balances:', e) }
 
   // Market regime
   try {
@@ -313,17 +394,20 @@ async function loadPage1() {
     if (mkt) { const r = mkt.regime || mkt.marketRegime || (mkt.fearGreed!=null ? (mkt.fearGreed<30?'Fear':mkt.fearGreed>70?'Greed':'Neutral') : '—'); setEl('p1-regime','textContent', r) }
   } catch(e) {}
 
-  // Holdings from spot balances
+  // Spot holdings only if wallet holdings empty
   try {
-    const b = await p1invoke('get-spot-balances', 6000)
-    const list = (b && (b.balances || b.holdings || b)) || []
-    const arr = Array.isArray(list) ? list.filter(h => Number(h.qty ?? h.free ?? h.amount ?? 0) > 0) : []
-    const el = document.getElementById('p1-holdings')
-    if (el) el.innerHTML = arr.length ? arr.slice(0,10).map(h => {
-      const sym = (h.coin || h.asset || '?').toUpperCase()
-      const qty = Number(h.qty ?? h.free ?? h.amount ?? 0)
-      return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border2);"><span style="font-weight:600;">${sym}</span><span style="font-family:'JetBrains Mono',monospace;color:var(--text2);">${qty.toPrecision(4)}</span></div>`
-    }).join('') : '<div style="color:var(--text3);font-size:11px;">No holdings yet</div>'
+    const holdEl = document.getElementById('p1-holdings')
+    const already = holdEl && holdEl.querySelector && holdEl.children.length && !/Connect a wallet|No spot|No holdings/i.test(holdEl.textContent||'')
+    if (!already) {
+      const spot = await p1invoke('get-spot-balances', 6000)
+      const list = (spot && (spot.balances || spot.holdings || spot)) || []
+      const arr = Array.isArray(list) ? list.filter(h => Number(h.qty ?? h.free ?? h.amount ?? 0) > 0) : []
+      if (holdEl) holdEl.innerHTML = arr.length ? arr.slice(0,10).map(h => {
+        const sym = (h.coin || h.asset || '?').toUpperCase()
+        const qty = Number(h.qty ?? h.free ?? h.amount ?? 0)
+        return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border2);"><span style="font-weight:600;">${sym}</span><span style="font-family:'JetBrains Mono',monospace;color:var(--text2);">${qty.toPrecision(4)}</span></div>`
+      }).join('') : '<div style="color:var(--text3);font-size:11px;">No holdings yet — connect WalletConnect or Binance</div>'
+    }
   } catch(e) {}
 
   // Watchlist from price alerts
@@ -336,10 +420,7 @@ async function loadPage1() {
     ).join('') : '<div style="color:var(--text3);font-size:11px;">No alerts set</div>'
   } catch(e) {}
 
-  // if holdings never resolved, show empty-state instead of eternal Loading…
-  { const el = document.getElementById('p1-holdings'); if (el && /Loading/.test(el.textContent)) el.innerHTML = '<div style="color:var(--text3);font-size:11px;">No holdings yet — connect Binance via 🔗</div>' }
-
-  // Tracked wallets (from saved settings — Trust Wallet etc.)
+  // Tracked wallets list (addresses)
   try {
     const s = await ipcRenderer.invoke('get-settings').catch(()=>null) || {}
     const wallets = Array.isArray(s.trackedWallets) ? s.trackedWallets : []
@@ -611,7 +692,7 @@ const pagesWrapper = document.getElementById('pages-wrapper')
 
 // Map page numbers to element IDs
 console.log('%cDASH BUILD 2026-07-22-fix4', 'color:#2dd4ff;font-weight:bold');
-const PAGE_IDS = { 1: 'page-1', 2: 'page-7', 3: 'trading-page', 5: 'page-5', 6: 'page-6', 7: 'page-7', 8: 'page-8' }
+const PAGE_IDS = { 1: 'page-1', 2: 'page-7', 3: 'trading-page', 5: 'page-5', 6: 'page-6', 7: 'page-7', 8: 'page-8', 9: 'page-9' }
 
 function navigateToPage(pageNum) {
   document.querySelectorAll('.overlay').forEach(o => o.classList.remove('open'))
@@ -662,6 +743,9 @@ function loadPageData(pageNum) {
         try { loadRoutinesUI() } catch (e) {}
       }
       restoreVoiceSettings().catch(() => {})
+    }
+    if (pageNum === 9) {
+      try { window.refreshAgentMissions?.() } catch (e) {}
     }
     if (pageNum === 6) loadWebsitePage().catch(() => {})
   }, 50)
@@ -1362,6 +1446,7 @@ function setupCoinSelector(prefix, settingKey) {
     if (!list) return
     list.innerHTML = coinState[prefix].custom.map(coin => `
       <div style="display:flex;align-items:center;gap:3px;background:rgba(0,212,255,0.15);border:1px solid rgba(0,212,255,0.3);border-radius:6px;padding:3px 8px;">
+        ${window.coinIconSvg ? window.coinIconSvg(coin, 14) : ''}
         <span style="font-size:11px;font-weight:600;">${coin}</span>
         <button onclick="removeCustomCoin('${prefix}','${coin}')" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:12px;padding:0 0 0 4px;">✕</button>
       </div>`).join('')
@@ -1417,6 +1502,7 @@ setTimeout(function() {
   setupCoinSelector('main', 'tradingCoins');
   setupCoinSelector('day', 'dayTradeCoins');
   setupCoinSelector('scalp', 'scalpCoins');
+  window.upgradeCoinButtons?.();
 }, 0);
 
 // Restore coin selections from settings
@@ -1441,7 +1527,8 @@ async function restoreCoinSelections(settings) {
     if (list && savedCustom.length) {
       list.innerHTML = savedCustom.map(coin => `
         <div style="display:flex;align-items:center;gap:3px;background:rgba(0,212,255,0.15);border:1px solid rgba(0,212,255,0.3);border-radius:6px;padding:3px 8px;">
-          <span style="font-size:11px;font-weight:600;">${coin}</span>
+          ${window.coinIconSvg ? window.coinIconSvg(coin, 14) : ''}
+        <span style="font-size:11px;font-weight:600;">${coin}</span>
           <button onclick="removeCustomCoin('${prefix}','${coin}')" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:12px;padding:0 0 0 4px;">✕</button>
         </div>`).join('')
     }
@@ -1492,7 +1579,7 @@ document.getElementById('pause-trading-btn')?.addEventListener('click', async ()
 })
 document.getElementById('resume-trading-btn')?.addEventListener('click', () => {
   ipcRenderer.send('resume-trading')
-  setEl('trading-status','textContent','✅ Trading Active')
+  setEl('trading-status','textContent','✅ Paper trading active')
   document.getElementById('trading-status').style.color = 'var(--green)'
 })
 
@@ -1645,44 +1732,86 @@ async function loadUsageStats() {
 
     // Auto extend toggle
     const autoToggle = document.getElementById('auto-extend-toggle')
-    if(!autoToggle) return
     if (autoToggle && stats.config?.auto_extend) autoToggle.classList.add('on')
 
     // Store stripe links + fill subscription card from pricing source of truth
-    window._stripeLinks = stats.stripeLinks || {}
+    window._paymentsWired = !!stats.paymentsWired
+    window._stripeLinks = window._paymentsWired ? (stats.stripeLinks || {}) : {}
     const vt = stats.pricing?.voiceTiers || {}
     const tierKey = stats.tierName || 'pro'
     const tierInfo = vt[tierKey] || stats.tier || {}
     const nameEl = document.getElementById('sub-tier-name')
     const priceEl = document.getElementById('sub-tier-price')
+    const badgeEl = document.getElementById('sub-tier-badge')
     if (nameEl) nameEl.textContent = (tierInfo.name || tierNames[tierKey] || tierKey || 'PRO').toUpperCase()
-    if (priceEl && tierInfo.price_annual != null) priceEl.textContent = `$${tierInfo.price_annual}/year`
+    if (priceEl) {
+      priceEl.textContent = window._paymentsWired && tierInfo.price_annual != null
+        ? `$${tierInfo.price_annual}/year`
+        : 'Local tier (not billed)'
+    }
+    if (badgeEl) {
+      badgeEl.textContent = window._paymentsWired ? 'ACTIVE' : 'DEV'
+      badgeEl.style.background = window._paymentsWired ? 'rgba(0,212,255,0.2)' : 'rgba(148,163,184,0.2)'
+      badgeEl.style.color = window._paymentsWired ? '#00d4ff' : 'var(--text2)'
+    }
+    const noteEl = document.getElementById('payments-wired-note')
+    if (noteEl) {
+      noteEl.style.display = window._paymentsWired ? 'none' : 'block'
+    }
     const addons = stats.pricing?.addons || {}
     const degenBtn = document.getElementById('btn-upgrade-degen')
     const dayBtn = document.getElementById('btn-day-pass')
     const packBtn = document.getElementById('btn-msg-pack')
-    if (degenBtn && vt.degen?.price_annual) degenBtn.textContent = `⬆️ Upgrade to Degen $${vt.degen.price_annual}/yr`
-    if (dayBtn && addons.day_pass?.price != null) dayBtn.textContent = `🎫 Buy Day Pass $${addons.day_pass.price}`
-    if (packBtn && addons.message_pack) {
-      const n = addons.message_pack.voice_messages || 500
-      const p = addons.message_pack.price
-      packBtn.textContent = p != null ? `📦 +${n} Voice msgs $${p}` : `📦 +${n} Voice msgs`
+    const limitDay = document.getElementById('buy-day-pass-btn')
+    const limitPack = document.getElementById('buy-msg-pack-btn')
+    const limitUp = document.getElementById('upgrade-plan-btn')
+    const payBtns = [degenBtn, dayBtn, packBtn, limitDay, limitPack, limitUp].filter(Boolean)
+    if (window._paymentsWired) {
+      payBtns.forEach(b => { b.disabled = false; b.style.opacity = ''; b.removeAttribute('title') })
+      if (autoToggle) { autoToggle.style.opacity = ''; autoToggle.style.pointerEvents = '' }
+      if (degenBtn && vt.degen?.price_annual) degenBtn.textContent = `⬆️ Upgrade to Degen $${vt.degen.price_annual}/yr`
+      if (dayBtn && addons.day_pass?.price != null) dayBtn.textContent = `🎫 Buy Day Pass $${addons.day_pass.price}`
+      if (packBtn && addons.message_pack) {
+        const n = addons.message_pack.voice_messages || 500
+        const p = addons.message_pack.price
+        packBtn.textContent = p != null ? `📦 +${n} Voice msgs $${p}` : `📦 +${n} Voice msgs`
+      }
+      if (limitDay && addons.day_pass?.price != null) limitDay.textContent = `🎫 Day Pass $${addons.day_pass.price}`
+      if (limitPack && addons.message_pack) limitPack.textContent = `📦 +${addons.message_pack.voice_messages || 500} msgs $${addons.message_pack.price ?? 5}`
+      if (limitUp) limitUp.textContent = '⬆️ Upgrade'
+    } else {
+      payBtns.forEach(b => { b.disabled = true; b.style.opacity = '0.75'; b.title = 'Payments not wired' })
+      if (autoToggle) { autoToggle.style.opacity = '0.45'; autoToggle.style.pointerEvents = 'none'; autoToggle.title = 'Payments not wired' }
+      if (degenBtn) degenBtn.textContent = '⬆️ Upgrade — coming soon'
+      if (dayBtn) dayBtn.textContent = '🎫 Day Pass — coming soon'
+      if (packBtn) packBtn.textContent = '📦 Voice pack — coming soon'
     }
 
   } catch(e) { console.error('Usage stats error:', e) }
 }
 
+function toastPaymentsNotWired() {
+  try {
+    if (typeof showToast === 'function') showToast('Payments aren’t wired yet — nothing was charged or unlocked.')
+    else alert('Payments aren’t wired yet — nothing was charged or unlocked.')
+  } catch (_) {}
+}
+
 // Limit action buttons
-document.getElementById('buy-day-pass-btn')?.addEventListener('click', () => {
-  ipcRenderer.send('add-day-pass')
+document.getElementById('buy-day-pass-btn')?.addEventListener('click', async () => {
+  if (!window._paymentsWired) return toastPaymentsNotWired()
+  const r = await ipcRenderer.invoke('add-day-pass').catch(() => ({ ok: false }))
+  if (!r?.ok) return toastPaymentsNotWired()
   if (window._stripeLinks?.day_pass) {
     ipcRenderer.invoke('open-url', window._stripeLinks.day_pass).catch(() => {})
   }
   setTimeout(loadUsageStats, 500)
 })
 
-document.getElementById('buy-msg-pack-btn')?.addEventListener('click', () => {
-  ipcRenderer.send('add-message-pack', 500)
+document.getElementById('buy-msg-pack-btn')?.addEventListener('click', async () => {
+  if (!window._paymentsWired) return toastPaymentsNotWired()
+  const r = await ipcRenderer.invoke('add-message-pack', 500).catch(() => ({ ok: false }))
+  if (!r?.ok) return toastPaymentsNotWired()
   if (window._stripeLinks?.message_pack) {
     ipcRenderer.invoke('open-url', window._stripeLinks.message_pack).catch(() => {})
   }
@@ -1690,12 +1819,31 @@ document.getElementById('buy-msg-pack-btn')?.addEventListener('click', () => {
 })
 
 document.getElementById('upgrade-plan-btn')?.addEventListener('click', () => {
-  if (window._stripeLinks?.upgrade_degen) {
-    ipcRenderer.invoke('open-url', window._stripeLinks.upgrade_degen).catch(() => {})
-  }
+  if (!window._paymentsWired || !window._stripeLinks?.upgrade_degen) return toastPaymentsNotWired()
+  ipcRenderer.invoke('open-url', window._stripeLinks.upgrade_degen).catch(() => {})
+})
+
+document.getElementById('btn-upgrade-degen')?.addEventListener('click', () => {
+  if (!window._paymentsWired || !window._stripeLinks?.upgrade_degen) return toastPaymentsNotWired()
+  ipcRenderer.invoke('open-url', window._stripeLinks.upgrade_degen).catch(() => {})
+})
+document.getElementById('btn-day-pass')?.addEventListener('click', async () => {
+  if (!window._paymentsWired) return toastPaymentsNotWired()
+  const r = await ipcRenderer.invoke('add-day-pass').catch(() => ({ ok: false }))
+  if (!r?.ok) return toastPaymentsNotWired()
+  if (window._stripeLinks?.day_pass) ipcRenderer.invoke('open-url', window._stripeLinks.day_pass).catch(() => {})
+  setTimeout(loadUsageStats, 500)
+})
+document.getElementById('btn-msg-pack')?.addEventListener('click', async () => {
+  if (!window._paymentsWired) return toastPaymentsNotWired()
+  const r = await ipcRenderer.invoke('add-message-pack', 500).catch(() => ({ ok: false }))
+  if (!r?.ok) return toastPaymentsNotWired()
+  if (window._stripeLinks?.message_pack) ipcRenderer.invoke('open-url', window._stripeLinks.message_pack).catch(() => {})
+  setTimeout(loadUsageStats, 500)
 })
 
 document.getElementById('auto-extend-toggle')?.addEventListener('click', function() {
+  if (!window._paymentsWired) return toastPaymentsNotWired()
   this.classList.toggle('on')
   ipcRenderer.send('set-auto-extend', this.classList.contains('on'))
 })
@@ -2001,11 +2149,11 @@ function showCoinLimitModal() {
     <div style="font-size:15px;font-weight:700;margin-bottom:8px;">3 Coin Limit</div>
     <div style="font-size:12px;color:var(--text2);margin-bottom:16px;line-height:1.5;">
       Free plan includes 3 coins.<br>
-      Add more coins for <b style="color:var(--accent)">$5/month each</b>.
+      Paid expansion isn’t wired yet — no charge, no fake upgrade.
     </div>
     <button onclick="document.getElementById('coin-limit-modal').remove()" 
       style="background:var(--accent);color:#000;border:none;padding:10px 20px;border-radius:8px;font-weight:700;cursor:pointer;width:100%;margin-bottom:8px;">
-      Upgrade — Coming Soon
+      Got it
     </button>
     <button onclick="document.getElementById('coin-limit-modal').remove()" 
       style="background:transparent;color:var(--text2);border:1px solid var(--border);padding:8px 20px;border-radius:8px;cursor:pointer;width:100%;">
@@ -2053,6 +2201,7 @@ function removeCustomCoin(prefix, coin) {
   const list = document.getElementById(`${prefix}-custom-coins-list`)
   if (list) list.innerHTML = coinState[prefix].custom.map(c => `
       <div style="display:flex;align-items:center;gap:3px;background:rgba(0,212,255,0.15);border:1px solid rgba(0,212,255,0.3);border-radius:6px;padding:3px 8px;">
+        ${window.coinIconSvg ? window.coinIconSvg(c, 14) : ''}
         <span style="font-size:11px;font-weight:600;">${c}</span>
         <button onclick="removeCustomCoin('${prefix}','${c}')" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:12px;padding:0 0 0 4px;">✕</button>
       </div>`).join('')
@@ -6642,3 +6791,134 @@ function dashAppFinishBoot() {
   setInterval(() => { try { loadPage1() } catch(e) {} }, 30000)
 }
 window.dashAppFinishBoot = dashAppFinishBoot
+
+// ── Agents mission board ───────────────────────────────────────────────────
+;(function initAgentMissionsBoard() {
+  const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+  const statusColor = (st) => ({
+    queued: 'var(--text3)', planning: 'var(--accent)', running: 'var(--accent)',
+    awaiting_confirm: '#ff9f0a', scheduled: '#64d2ff', done: 'var(--green)', failed: 'var(--red)', cancelled: 'var(--text3)',
+    confirmed: 'var(--green)', skipped: 'var(--text3)'
+  })[st] || 'var(--text2)'
+
+  function renderAgents(m) {
+    const agents = m.agents || []
+    if (!agents.length) return ''
+    return `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">` +
+      agents.map(a => {
+        const st = a.status || 'queued'
+        return `<div style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg2);">
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:11px;font-weight:700;">${esc(a.name || a.action)}</div>
+            <div style="font-size:10px;color:var(--text3);margin-top:2px;line-height:1.35;">${esc(a.query || '').slice(0, 120)}</div>
+            ${a.summary ? `<div style="font-size:10px;color:var(--text2);margin-top:4px;">${esc(a.summary).slice(0, 180)}</div>` : ''}
+          </div>
+          <div style="font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:${statusColor(st)};white-space:nowrap;">${esc(st)}</div>
+        </div>`
+      }).join('') + `</div>`
+  }
+
+  function renderMissionCard(m) {
+    const pct = Math.max(0, Math.min(100, m.progress || 0))
+    const lastLog = (m.logs && m.logs.length) ? m.logs[m.logs.length - 1].text : ''
+    const summary = m.summary || lastLog || ''
+    const canCancel = m.status === 'queued' || m.status === 'running' || m.status === 'planning' || m.status === 'awaiting_confirm' || m.status === 'scheduled'
+    const needsConfirm = m.status === 'awaiting_confirm' && m.pendingConfirm
+    return `<div class="tg-section" data-mission-id="${esc(m.id)}" style="padding:12px;margin-bottom:8px;${needsConfirm ? 'border-color:#ff9f0a;' : ''}">
+      <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:12px;font-weight:700;">${esc(m.agentName || 'Mission')}</div>
+          <div style="font-size:12px;color:var(--text);margin-top:4px;line-height:1.4;">${esc(m.goal)}</div>
+          <div style="font-size:10px;color:var(--text3);margin-top:4px;">via ${esc(m.source || 'ui')} · ${(m.agents || []).length} agent(s)${m.schedule ? ' · ' + esc(m.schedule.recurrence === 'daily' ? ('Daily ' + (((m.schedule.hour+11)%12)+1) + ':' + String(m.schedule.minute||0).padStart(2,'0') + (m.schedule.hour>=12?' PM':' AM')) : 'scheduled') : ''}</div>
+        </div>
+        <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:${statusColor(m.status)};white-space:nowrap;">${esc(m.status)}${m.status==='running'||m.status==='planning'?' · '+pct+'%':''}</div>
+      </div>
+      ${(m.status === 'running' || m.status === 'planning' || m.status === 'queued') ? `<div style="height:4px;background:var(--bg3);border-radius:99px;margin-top:10px;overflow:hidden;"><div style="height:100%;width:${pct}%;background:var(--accent);border-radius:99px;transition:width .3s;"></div></div>` : ''}
+      ${renderAgents(m)}
+      ${summary ? `<div style="font-size:11px;color:var(--text2);margin-top:8px;line-height:1.45;white-space:pre-wrap;">${esc(summary).slice(0, 500)}</div>` : ''}
+      ${needsConfirm ? `<div style="margin-top:10px;padding:10px;border-radius:10px;background:rgba(255,159,10,.12);border:1px solid rgba(255,159,10,.35);">
+        <div style="font-size:11px;font-weight:700;color:#ff9f0a;margin-bottom:6px;">Needs your confirm</div>
+        <div style="font-size:11px;color:var(--text2);line-height:1.4;margin-bottom:8px;">${esc(m.pendingConfirm.prompt || 'Continue?')}</div>
+        <div style="display:flex;gap:8px;">
+          <button type="button" data-confirm-mission="${esc(m.id)}" data-approved="1" style="padding:7px 12px;border-radius:8px;border:none;background:#ff9f0a;color:#111;font-size:11px;font-weight:700;cursor:pointer;">Confirm</button>
+          <button type="button" data-confirm-mission="${esc(m.id)}" data-approved="0" style="padding:7px 12px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--text2);font-size:11px;cursor:pointer;">Skip</button>
+        </div>
+      </div>` : ''}
+      ${canCancel ? `<button type="button" data-cancel-mission="${esc(m.id)}" style="margin-top:8px;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--text2);font-size:11px;cursor:pointer;">Cancel</button>` : ''}
+    </div>`
+  }
+
+  async function refreshAgentMissions() {
+    const host = document.getElementById('agent-mission-list')
+    if (!host) return
+    const r = await ipcRenderer.invoke('agent-mission-list').catch(() => null)
+    const list = r?.missions || []
+    if (!list.length) {
+      host.innerHTML = '<div style="color:var(--text3);font-size:12px;padding:16px 0;text-align:center;">No missions yet — type a goal above or ask her to do something.</div>'
+      return
+    }
+    host.innerHTML = list.map(renderMissionCard).join('')
+  }
+  window.refreshAgentMissions = refreshAgentMissions
+
+  async function launchMission() {
+    const input = document.getElementById('agent-mission-input')
+    const hint = document.getElementById('agent-mission-hint')
+    const goal = (input?.value || '').trim()
+    if (!goal) {
+      if (hint) hint.textContent = 'Type what you want her to do first.'
+      return
+    }
+    const btn = document.getElementById('agent-mission-launch')
+    if (btn) { btn.disabled = true; btn.textContent = 'Launching…' }
+    if (hint) hint.textContent = 'Spawning agents…'
+    const r = await ipcRenderer.invoke('agent-mission-create', { goal, source: 'ui' }).catch((e) => ({ ok: false, error: e.message }))
+    if (btn) { btn.disabled = false; btn.textContent = 'Launch mission' }
+    if (!r?.ok) {
+      if (hint) hint.textContent = r?.error || 'Could not start mission.'
+      return
+    }
+    if (input) input.value = ''
+    if (hint) hint.textContent = r.scheduled
+      ? `Scheduled ${r.mission?.schedule ? 'daily' : ''} — first draft running now.`
+      : 'Mission live — agents updating below.'
+    await refreshAgentMissions()
+  }
+
+  document.getElementById('agent-mission-launch')?.addEventListener('click', () => launchMission())
+  document.getElementById('agent-mission-refresh')?.addEventListener('click', () => refreshAgentMissions())
+  document.getElementById('agent-mission-input')?.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); launchMission() }
+  })
+  document.getElementById('agent-mission-list')?.addEventListener('click', async (e) => {
+    const cancelId = e.target?.dataset?.cancelMission
+    if (cancelId) {
+      await ipcRenderer.invoke('agent-mission-cancel', { id: cancelId }).catch(() => {})
+      refreshAgentMissions()
+      return
+    }
+    const confirmId = e.target?.dataset?.confirmMission
+    if (confirmId) {
+      const approved = e.target.dataset.approved === '1'
+      e.target.disabled = true
+      await ipcRenderer.invoke('agent-mission-confirm', { id: confirmId, approved }).catch(() => {})
+      refreshAgentMissions()
+    }
+  })
+
+  ipcRenderer.on('agent-mission-update', (_e, mission) => {
+    if (!mission?.id) return
+    const host = document.getElementById('agent-mission-list')
+    if (!host) return
+    const existing = host.querySelector(`[data-mission-id="${mission.id}"]`)
+    if (existing) {
+      const wrap = document.createElement('div')
+      wrap.innerHTML = renderMissionCard(mission)
+      existing.replaceWith(wrap.firstChild)
+    } else {
+      refreshAgentMissions()
+    }
+  })
+
+  setTimeout(() => refreshAgentMissions().catch(() => {}), 1200)
+})()

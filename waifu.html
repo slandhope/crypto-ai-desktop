@@ -37,12 +37,15 @@
     .btn {
       position:relative; width:40px; height:40px; border-radius:50%;
       display:flex; align-items:center; justify-content:center;
-      cursor:pointer; font-size:15px; z-index:1;
+      cursor:pointer; z-index:1;
       transition:transform 0.18s cubic-bezier(0.22,1,0.36,1), background 0.18s;
       background:transparent; border:none; color:#1d1d1f;
     }
+    .btn .ui-ico { width:18px; height:18px; display:block; opacity:0.88; }
+    .btn:hover .ui-ico { opacity:1; }
     .btn:hover { transform:scale(1.06); background:rgba(255,255,255,0.55); }
     .btn:active { transform:scale(0.96); }
+    #wp-btn .ui-ico { width:18px; height:18px; display:block; opacity:0.88; }
 
 
     #her-mute-btn.muted { background:rgba(248,113,113,0.25); border-color:rgba(248,113,113,0.45); }
@@ -179,13 +182,13 @@
   <div id="gemini-indicator">● GEMINI LIVE</div>
 
   <div id="chrome-dock">
-    <div id="history-btn"  class="btn" title="Chat history">📜</div>
-    <div id="her-mute-btn" class="btn" title="Mute her voice">🔊</div>
-    <div id="mic-mute-btn" class="btn" title="Mute your mic">🎤</div>
-    <div id="webcam-btn"   class="btn" title="Toggle camera">📷</div>
-    <div id="dashboard-btn" class="btn" title="Dashboard">📊</div>
-    <div id="study-btn" class="btn" title="Study with Asuka">📚</div>
-    <div id="care-btn" class="btn" title="Care & Shop">🎀</div>
+    <div id="history-btn"  class="btn" title="Chat history"></div>
+    <div id="her-mute-btn" class="btn" title="Mute her voice"></div>
+    <div id="mic-mute-btn" class="btn" title="Mute your mic"></div>
+    <div id="webcam-btn"   class="btn" title="Toggle camera"></div>
+    <div id="dashboard-btn" class="btn" title="Dashboard"></div>
+    <div id="study-btn" class="btn" title="Study with Asuka"></div>
+    <div id="care-btn" class="btn" title="Care & Shop"></div>
   </div>
 
 
@@ -267,6 +270,7 @@
     </div>
   </div>
 
+  <script src="./ui-icons.js"></script>
   <script src="./assets/live2dcubismcore.min.js"></script>
   <script src="./node_modules/pixi.js/dist/browser/pixi.min.js"></script>
   <script src="./node_modules/pixi-live2d-display/dist/cubism4.min.js"></script>
@@ -327,6 +331,19 @@
     const historyBtn    = document.getElementById('history-btn')
     const historyPanel  = document.getElementById('history-panel')
     const historyClear  = document.getElementById('history-clear')
+
+    function dockIcon(el, name) {
+      if (window.setBtnIcon) window.setBtnIcon(el, name, 18)
+      else if (el) el.textContent = name
+    }
+    dockIcon(historyBtn, 'list')
+    dockIcon(herMuteBtn, 'volume')
+    dockIcon(micMuteBtn, 'mic')
+    dockIcon(webcamBtn, 'camera')
+    dockIcon(dashBtn, 'chart')
+    dockIcon(document.getElementById('study-btn'), 'book')
+    dockIcon(document.getElementById('care-btn'), 'ribbon')
+    dockIcon(document.getElementById('wp-btn'), 'image')
 
     function setStatus(msg) { statusEl.textContent = msg }
 
@@ -998,6 +1015,10 @@
 - Portfolio, wallet check → MUST use ask_claude tool
 - News, latest news → MUST use ask_claude tool
 - CT / Twitter / X sentiment, "what is CT saying", web research, look up online → MUST use grok_research tool
+- Find jobs, job search, open roles → MUST use find_jobs tool
+- Draft resume, cover letter, application materials for a job → MUST use draft_job_application tool (never claim you submitted an application)
+- Long multi-step tasks ("do this for me", research then write, find jobs then draft materials) → MUST use spawn_agent_mission tool, then update them from the result
+- "how's my mission / agent / task" → MUST use check_agent_mission tool
 - Morning briefing → MUST use ask_claude tool
 - Contract scan → MUST use ask_claude tool
 - NEVER answer market data from memory — ALWAYS use tools
@@ -1041,8 +1062,54 @@ VOICE RESPONSE RULES — CRITICAL:
                     }
                   },
                   {
+                    name: 'find_jobs',
+                    description: 'Search live job listings for a role/field (and optional location). Returns openings to summarize — does NOT apply. Costs research credits.',
+                    parameters: {
+                      type: 'object',
+                      properties: {
+                        query: { type: 'string', description: 'Job title or field e.g. junior frontend engineer' },
+                        location: { type: 'string', description: 'City/region or Remote' }
+                      },
+                      required: ['query']
+                    }
+                  },
+                  {
+                    name: 'draft_job_application',
+                    description: 'Draft a resume + cover letter for a role, save/open as a document for the user to review. Does NOT submit applications. YOU pass role and any experience notes they gave.',
+                    parameters: {
+                      type: 'object',
+                      properties: {
+                        role: { type: 'string', description: 'Target job title' },
+                        company: { type: 'string', description: 'Optional company name' },
+                        notes: { type: 'string', description: 'Experience, skills, or details they mentioned' }
+                      },
+                      required: ['role']
+                    }
+                  },
+                  {
+                    name: 'spawn_agent_mission',
+                    description: 'Spawn a background mission with specialist agents for a user goal (research, jobs, docs, email draft, apply). Returns immediately. User watches Agents tab. Risky steps (send/apply) pause for their confirm. Prefer this when they say "do this for me" / "handle this" / multi-step tasks.',
+                    parameters: {
+                      type: 'object',
+                      properties: {
+                        goal: { type: 'string', description: 'Full mission in their words' }
+                      },
+                      required: ['goal']
+                    }
+                  },
+                  {
+                    name: 'check_agent_mission',
+                    description: 'Check status of a running or recent agent mission so you can update the user.',
+                    parameters: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', description: 'Optional mission id; omit for latest' }
+                      }
+                    }
+                  },
+                  {
                     name: 'ask_claude',
-                    description: 'Use for everything except live market data: watchlist, YouTube, music, websites, trading advice, news, portfolio, alerts, journal, contract scan, morning briefing, DCA calc, risk calc',
+                    description: 'Use for everything except live market data and dedicated tools above: watchlist, YouTube, music, websites, trading advice, news, portfolio, alerts, journal, contract scan, morning briefing, DCA calc, risk calc',
                     parameters: {
                       type: 'object',
                       properties: {
@@ -1553,7 +1620,7 @@ VOICE RESPONSE RULES — CRITICAL:
     function setDND(on) {
       window._dnd = on
       isHerMuted = on
-      herMuteBtn.textContent = on ? '🔇' : '🔊'
+      dockIcon(herMuteBtn, on ? 'mute' : 'volume')
       herMuteBtn.classList.toggle('muted', on)
       document.body.style.transition = 'opacity .5s'
       document.body.style.opacity = on ? '0.45' : '1'
@@ -1599,6 +1666,30 @@ VOICE RESPONSE RULES — CRITICAL:
         } else if (fc.name === 'grok_research') {
           setStatus('Researching web & X...')
           result = await ipcRenderer.invoke('grok-research', { query: fc.args.query })
+        } else if (fc.name === 'find_jobs') {
+          setStatus('Searching jobs...')
+          result = await ipcRenderer.invoke('agent-find-jobs', { query: fc.args.query, location: fc.args.location || '' })
+        } else if (fc.name === 'draft_job_application') {
+          setStatus('Drafting application pack...')
+          result = await ipcRenderer.invoke('agent-draft-job-application', {
+            role: fc.args.role,
+            company: fc.args.company || '',
+            notes: fc.args.notes || '',
+          })
+        } else if (fc.name === 'spawn_agent_mission') {
+          setStatus('Spawning agent...')
+          const r = await ipcRenderer.invoke('agent-mission-create', { goal: fc.args.goal, source: 'voice' }).catch(() => null)
+          if (r?.ok && r.mission) {
+            if (r.scheduled) {
+              result = `Recurring mission scheduled (${r.mission.schedule?.hour ?? 9}:00). Tell them warmly it's on the Agents tab, first draft is generating now, then daily after that.`
+            } else {
+              result = `Mission spawned (id ${r.mission.id}). Tell them warmly in one short line that agents are working and they can watch the Agents tab — confirm there if she asks before send/apply. Do not claim finished yet.`
+            }
+          } else {
+            result = 'Could not start the mission: ' + (r?.error || 'unknown') + '. Apologize briefly.'
+          }
+        } else if (fc.name === 'check_agent_mission') {
+          result = await ipcRenderer.invoke('agent-mission-status-speak', { id: fc.args.id || '' }).catch(() => 'Could not check mission status.')
         } else if (fc.name === 'point_and_do') {
           const pa = await ipcRenderer.invoke('pointed-action', { instruction: fc.args.instruction }).catch(()=>null)
           if (pa?.did === 'revised') {
@@ -1938,7 +2029,7 @@ VOICE RESPONSE RULES — CRITICAL:
         webcamStream = await navigator.mediaDevices.getUserMedia({ video: { width:640, height:480 } })
         webcamVideo.srcObject = webcamStream
         webcamActive = true
-        webcamBtn.classList.add('active'); webcamBtn.textContent = '🎥'
+        webcamBtn.classList.add('active'); dockIcon(webcamBtn, 'camera')
 
         // Monitor stream health — restart if track dies
         webcamStream.getVideoTracks()[0]?.addEventListener('ended', () => {
@@ -1983,7 +2074,7 @@ VOICE RESPONSE RULES — CRITICAL:
       webcamActive = false
       if (cameraInterval) { clearInterval(cameraInterval); cameraInterval = null }
       if (webcamStream) { webcamStream.getTracks().forEach(t => t.stop()); webcamStream = null }
-      webcamBtn.classList.remove('active'); webcamBtn.textContent = '📷'
+      webcamBtn.classList.remove('active'); dockIcon(webcamBtn, 'camera')
       setStatus('Listening...')
     }
 
@@ -2716,14 +2807,14 @@ VOICE RESPONSE RULES — CRITICAL:
     // ── Buttons ───────────────────────────────────────────────────────────
     herMuteBtn.addEventListener('click', () => {
       isHerMuted = !isHerMuted
-      herMuteBtn.textContent = isHerMuted ? '🔇' : '🔊'
+      dockIcon(herMuteBtn, isHerMuted ? 'mute' : 'volume')
       isHerMuted ? herMuteBtn.classList.add('muted') : herMuteBtn.classList.remove('muted')
       if (isHerMuted) stopCurrentAudio()
     })
 
     micMuteBtn.addEventListener('click', () => {
       isMicMuted = !isMicMuted
-      micMuteBtn.textContent = isMicMuted ? '🚫' : '🎤'
+      dockIcon(micMuteBtn, isMicMuted ? 'micOff' : 'mic')
       isMicMuted ? micMuteBtn.classList.add('muted') : micMuteBtn.classList.remove('muted')
       if (isMicMuted) stopMicStreaming()
       else startMicStreaming()
@@ -3321,7 +3412,7 @@ VOICE RESPONSE RULES — CRITICAL:
 
 
 <!-- ══ Quick wallpaper switcher (beside her) ══ -->
-<div id="wp-btn" title="Wallpapers" style="position:fixed;bottom:180px;left:10px;width:38px;height:38px;border-radius:50%;background:rgba(255,255,255,0.42);border:0.5px solid rgba(255,255,255,0.55);display:flex;align-items:center;justify-content:center;font-size:16px;cursor:pointer;z-index:9001;backdrop-filter:blur(40px) saturate(1.85);box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.72),0 8px 28px rgba(0,0,0,0.08);">🖼️</div>
+<div id="wp-btn" title="Wallpapers" style="position:fixed;bottom:180px;left:10px;width:38px;height:38px;border-radius:50%;background:rgba(255,255,255,0.42);border:0.5px solid rgba(255,255,255,0.55);display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:9001;backdrop-filter:blur(40px) saturate(1.85);box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.72),0 8px 28px rgba(0,0,0,0.08);color:#1d1d1f;"></div>
 <div id="wp-pop" style="display:none;position:fixed;bottom:180px;left:56px;width:210px;max-height:280px;overflow-y:auto;background:rgba(255,255,255,0.48);backdrop-filter:blur(40px) saturate(1.85);border:0.5px solid rgba(255,255,255,0.55);border-radius:18px;padding:8px;z-index:9001;box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.65),0 16px 48px rgba(0,0,0,0.10);">
   <div style="font-size:11px;font-weight:700;color:#6b7289;margin:2px 4px 8px;">Wallpapers</div>
   <div id="wp-pop-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;"></div>

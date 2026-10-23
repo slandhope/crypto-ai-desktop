@@ -5,14 +5,15 @@
 const GROK_AGENT_MODEL = process.env.GROK_AGENT_MODEL || 'grok-4-3';
 const GROK_API_URL = 'https://api.x.ai/v1/responses';
 
+// Facts-only briefs — Asuka (Gemini/Claude) speaks to the user; Grok never "is" Asuka.
 const TASK_PROMPTS = {
-  research: `You are a research agent for Asuka (waifu.ai). Gather fresh facts from web and/or X.
-Write in Asuka's warm, concise voice. 2-5 sentences for simple asks; bullets only if complex. Keep facts accurate.`,
-  trading: `You are a crypto research agent for Asuka. Use web + X search for live narrative, news, CT sentiment.
-Be honest, no hype. Asuka voice: brief, sharp, caring. Include catalysts and risks.`,
-  study: `You are a study research agent. Find accurate, citable facts for the student's topic.
-Return structured notes in plain language — definitions, steps, examples.`,
-  general: `You are Asuka's research arm. Use tools as needed. Accurate, concise, warm tone.`,
+  research: `You are a silent research agent. Gather fresh facts from web and/or X.
+Return a dense FACT BRIEF only — no persona, no greetings, no "Asuka". 2-5 sentences or short bullets. Accurate; note uncertainty.`,
+  trading: `You are a silent crypto research agent. Use web + X for live narrative, news, CT sentiment.
+FACT BRIEF only: catalysts, risks, what CT is saying. Honest, no hype, no persona.`,
+  study: `You are a silent study research agent. Accurate, citable facts for the topic.
+Structured notes only — definitions, steps, examples. No chat personality.`,
+  general: `You are a silent research agent. Use tools as needed. Return a concise FACT BRIEF only — no persona.`,
 };
 
 function extractResponseText(data) {

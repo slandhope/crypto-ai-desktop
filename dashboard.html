@@ -985,8 +985,22 @@
     top: 2px; left: 2px;
     transition: transform 0.3s;
   }
+  .ui-ico-wrap {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: -0.16em;
+    margin-right: 6px;
+    opacity: 0.72;
+  }
+  .ui-ico { display: block; }
+  h1 .ui-ico-wrap, h2 .ui-ico-wrap, h3 .ui-ico-wrap { opacity: 0.55; }
+  button:hover .ui-ico-wrap, .active .ui-ico-wrap { opacity: 1; }
+
   .coin-btn {
-    padding: 6px 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 13px 5px 6px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 550;
@@ -996,6 +1010,14 @@
     color: var(--text2);
     transition: all 0.15s;
   }
+  .coin-btn .coin-ico {
+    flex: 0 0 auto;
+    border-radius: 999px;
+    filter: drop-shadow(0 1px 2px rgba(15,23,42,0.22));
+  }
+  .coin-btn .coin-lbl { letter-spacing: 0.02em; }
+  .coin-btn:not(.active) .coin-ico { opacity: 0.62; filter: saturate(0.55); }
+  .coin-btn:hover .coin-ico { opacity: 1; filter: saturate(1); }
   .coin-btn:hover { color: var(--text); border-color: rgba(59,130,246,0.28); }
   .coin-btn.active {
     background: rgba(59,130,246,0.12);
@@ -1930,35 +1952,43 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         var p = arg !== undefined ? ipc.invoke(ch, arg) : ipc.invoke(ch);
         return Promise.race([p, new Promise(function(r) { setTimeout(function() { r(null); }, ms || 5000); })]).catch(function() { return null; });
       }
-      race('get-paper-stats', null, 5000).then(function(stats) {
-        if (!stats) return;
+      function money(n) {
+        if (n == null || !isFinite(Number(n))) return '—';
+        return '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      }
+      race('get-home-balances', null, 12000).then(function(b) {
+        if (!b) return;
         var el = document.getElementById('p1-total');
-        if (el) el.textContent = '$' + Number(stats.balance || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        var tp = Number(stats.totalPnl || 0);
+        if (el && b.paper) el.textContent = money(b.paper.balance);
+        var tp = Number((b.paper && b.paper.totalPnl) || 0);
         var tpEl = document.getElementById('p1-totalpnl');
         if (tpEl) { tpEl.textContent = (tp >= 0 ? '+' : '') + '$' + tp.toFixed(0); tpEl.style.color = tp >= 0 ? 'var(--green)' : 'var(--red)'; }
-        var dp = Number(stats.todayPnl || stats.dayPnl || stats.totalPnl || 0);
-        var dpEl = document.getElementById('p1-daypnl');
-        if (dpEl) { dpEl.textContent = (dp >= 0 ? '▲ +' : '▼ ') + '$' + Math.abs(dp).toFixed(2) + ' today'; dpEl.style.color = dp >= 0 ? 'var(--green)' : 'var(--red)'; }
-        var wr = document.getElementById('p1-winrate'); if (wr) wr.textContent = (stats.winRate || 0) + '%';
+        var wr = document.getElementById('p1-winrate');
+        if (wr && b.paper) {
+          var den = (b.paper.wins || 0) + (b.paper.losses || 0);
+          wr.textContent = (den ? Math.round((b.paper.wins || 0) / den * 100) : 0) + '%';
+        }
         var op = document.getElementById('p1-open');
-        if (op) op.textContent = String(stats.openCount ?? stats.openTrades ?? stats.open ?? 0);
+        if (op && b.paper) op.textContent = String(b.paper.open || 0);
+        var exCard = document.getElementById('p1-exchange-card');
+        var exBal = document.getElementById('p1-exchange-bal');
+        if (exCard && b.exchange) {
+          exCard.style.display = 'block';
+          if (exBal) exBal.textContent = money(b.exchange.balance);
+        }
+        var wBal = document.getElementById('p1-wallet-bal');
+        var wLine = document.getElementById('p1-wallet-line');
+        var wBadge = document.getElementById('p1-wallet-badge');
+        if (b.wallet && b.wallet.address) {
+          if (wBal) wBal.textContent = b.wallet.error === 'no_moralis_key' ? 'n/a' : money(b.wallet.balance);
+          if (wBadge) wBadge.textContent = b.wallet.live ? 'LIVE' : 'LINKED';
+          if (wLine) wLine.textContent = (b.wallet.address.slice(0,6) + '…' + b.wallet.address.slice(-4));
+        }
       });
       race('get-market-overview', null, 4000).then(function(mkt) {
         if (!mkt) return;
         var r = mkt.regime || mkt.marketRegime || '—';
         var rg = document.getElementById('p1-regime'); if (rg) rg.textContent = r;
-      });
-      race('get-spot-balances', null, 5000).then(function(b) {
-        var list = (b && (b.balances || b.holdings || b)) || [];
-        var arr = Array.isArray(list) ? list.filter(function(h) { return Number(h.qty || h.free || h.amount || 0) > 0; }) : [];
-        var el = document.getElementById('p1-holdings');
-        if (!el) return;
-        el.innerHTML = arr.length ? arr.slice(0, 10).map(function(h) {
-          var sym = (h.coin || h.asset || '?').toUpperCase();
-          var qty = Number(h.qty || h.free || h.amount || 0);
-          return '<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border2);"><span style="font-weight:600;">' + sym + '</span><span style="font-family:\'JetBrains Mono\',monospace;color:var(--text2);">' + qty.toPrecision(4) + '</span></div>';
-        }).join('') : '<div style="color:var(--text3);font-size:11px;">No holdings yet — connect Binance via 🔗</div>';
       });
     } catch(e) {}
   }
@@ -2109,7 +2139,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
 <div id="topbar">
   <div id="logo">CRYPTO.AI</div>
   <div id="topbar-center">
-    <div id="live-pill"><div id="live-dot"></div>Live</div>
+    <div id="live-pill" title="App is online — not live exchange trading"><div id="live-dot"></div>Online</div>
     <div id="session-badge"></div>
   </div>
   <div id="page-tabs">
@@ -2119,6 +2149,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     <div class="page-tab" data-page="6" id="website-tab" style="display:none;">Website</div>
     <div class="page-tab" data-page="7">Callers</div>
     <div class="page-tab" data-page="8">Customize</div>
+    <div class="page-tab" data-page="9">Agents</div>
     <div class="page-tab" data-page="5">More</div>
     <!-- Dev tab removed — access via Settings -->
   </div>
@@ -2183,25 +2214,44 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     <div id="edit-btn">Edit Character</div>
   </div>
 
-  <!-- 2: PORTFOLIO / P&L -->
+  <!-- 2: PORTFOLIO / BALANCES (separate books — never mixed) -->
   <div class="col" id="col-portfolio" style="overflow-y:auto;">
     <div class="col-header" style="display:flex;justify-content:space-between;align-items:center;">
-      <span>Portfolio</span>
+      <span>Balances</span>
       <span id="p1-conn-btn" style="font-size:10px;font-weight:700;padding:3px 10px;border-radius:999px;background:rgba(45,212,255,0.12);color:var(--accent);cursor:pointer;text-transform:none;letter-spacing:0;">🔗 Connect</span>
     </div>
-    <div style="padding:16px;">
-      <div style="font-size:11px;color:var(--text2);">Total Value</div>
-      <div id="p1-total" style="font-size:26px;font-weight:800;font-family:'JetBrains Mono',monospace;margin:2px 0 4px;">$0.00</div>
-      <div id="p1-daypnl" style="font-size:13px;font-weight:700;">—</div>
+    <div id="p1-balances" style="padding:10px 12px 8px;display:flex;flex-direction:column;gap:8px;">
+      <div class="p1-bal-row" style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg2);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="font-size:11px;color:var(--text2);font-weight:600;">Paper trading <span style="font-size:9px;color:#fbbf24;border:1px solid rgba(251,191,36,0.4);border-radius:5px;padding:1px 5px;margin-left:4px;">SIM</span></div>
+          <div id="p1-total" style="font-size:16px;font-weight:800;font-family:'JetBrains Mono',monospace;">$0.00</div>
+        </div>
+        <div id="p1-daypnl" style="font-size:11px;color:var(--text3);margin-top:4px;">Simulated book — not your wallet</div>
+      </div>
+      <div class="p1-bal-row" id="p1-exchange-card" style="display:none;padding:10px 12px;border-radius:10px;border:1px solid rgba(251,191,36,0.25);background:rgba(251,191,36,0.06);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="font-size:11px;color:var(--text2);font-weight:600;">Binance testnet <span style="font-size:9px;color:#fbbf24;border:1px solid rgba(251,191,36,0.4);border-radius:5px;padding:1px 5px;margin-left:4px;">TESTNET</span></div>
+          <div id="p1-exchange-bal" style="font-size:16px;font-weight:800;font-family:'JetBrains Mono',monospace;">—</div>
+        </div>
+        <div id="p1-exchange-line" style="font-size:11px;color:var(--text3);margin-top:4px;"></div>
+      </div>
+      <div class="p1-bal-row" id="p1-wallet-card" style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg2);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="font-size:11px;color:var(--text2);font-weight:600;">WalletConnect <span id="p1-wallet-badge" style="font-size:9px;color:var(--text3);border:1px solid var(--border);border-radius:5px;padding:1px 5px;margin-left:4px;">OFF</span></div>
+          <div id="p1-wallet-bal" style="font-size:16px;font-weight:800;font-family:'JetBrains Mono',monospace;">—</div>
+        </div>
+        <div id="p1-wallet-line" style="font-size:11px;color:var(--text3);margin-top:4px;">Not connected — tap Connect</div>
+      </div>
+      <div id="p1-tracked-bals" style="display:none;"></div>
     </div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--border2);">
-      <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Win Rate</div><div id="p1-winrate" style="font-size:17px;font-weight:700;font-family:'JetBrains Mono',monospace;">0%</div></div>
+      <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Paper WR</div><div id="p1-winrate" style="font-size:17px;font-weight:700;font-family:'JetBrains Mono',monospace;">0%</div></div>
       <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Open</div><div id="p1-open" style="font-size:17px;font-weight:700;font-family:'JetBrains Mono',monospace;">0</div></div>
-      <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Total P&L</div><div id="p1-totalpnl" style="font-size:15px;font-weight:700;font-family:'JetBrains Mono',monospace;">$0</div></div>
+      <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Paper P&L</div><div id="p1-totalpnl" style="font-size:15px;font-weight:700;font-family:'JetBrains Mono',monospace;">$0</div></div>
       <div style="background:var(--bg);padding:12px 14px;"><div style="font-size:10px;color:var(--text2);">Regime</div><div id="p1-regime" style="font-size:13px;font-weight:700;">—</div></div>
     </div>
     <div class="col-header" style="margin-top:8px;">Holdings</div>
-    <div id="p1-holdings" style="padding:6px 14px 16px;font-size:12px;"><div style="color:var(--text3);font-size:11px;">No holdings yet — connect Binance via 🔗</div></div>
+    <div id="p1-holdings" style="padding:6px 14px 16px;font-size:12px;"><div style="color:var(--text3);font-size:11px;">Connect a wallet or Binance to see holdings</div></div>
   </div>
 
   <!-- 3: WATCHLIST / WALLETS -->
@@ -2237,7 +2287,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
 <div class="page" id="trading-page" data-page-id="3">
 
   <!-- Trading Sub-Nav: Status → bots → extras -->
-  <div id="trade-subnav" style="display:flex;gap:0;border-bottom:1px solid var(--border);flex-shrink:0;overflow-x:auto;">
+  <div id="trade-subnav" style="display:flex;gap:0;border-bottom:1px solid var(--border);flex-shrink:0;overflow-x:auto;align-items:center;">
     <button class="trade-tab active" data-tab="overview">Status</button>
     <button class="trade-tab" data-tab="maintrade">Main</button>
     <button class="trade-tab" data-tab="daytrade">Day</button>
@@ -2247,6 +2297,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     <button class="trade-tab trade-tab-adv" data-tab="sniper">Sniper</button>
     <button class="trade-tab trade-tab-adv" data-tab="launch">Launch</button>
     <button class="trade-tab trade-tab-adv" data-tab="autodesk">Auto-Desk</button>
+    <span style="margin-left:auto;font-size:9px;font-weight:700;letter-spacing:0.04em;padding:3px 8px;border-radius:6px;background:rgba(251,191,36,0.15);color:#fbbf24;border:1px solid rgba(251,191,36,0.3);flex-shrink:0;margin-right:10px;" title="No mainnet orders from this tab">PAPER</span>
   </div>
 
   <!-- ══════ STATUS / OVERVIEW TAB ══════ -->
@@ -2256,8 +2307,8 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     <div class="tg-section ux-guide" style="margin:12px 12px 10px;padding:12px 14px;">
       <div style="font-size:13px;font-weight:700;margin-bottom:4px;">How trading works here</div>
       <div style="font-size:11px;color:var(--text2);line-height:1.45;margin-bottom:10px;">
-        Turn bots on below. <b>Main</b> = swing trades · <b>Day</b> = same-day · <b>Scalp</b> = short bursts.
-        Everything is paper/testnet until you connect a live exchange in Settings.
+        Turn bots on below. <b>Main</b> = swing · <b>Day</b> = same-day · <b>Scalp</b> = short bursts.
+        <b>Paper / testnet only</b> — no mainnet orders. Connecting Binance uses testnet first unless you explicitly go live in Settings.
       </div>
       <div class="bot-status-grid" id="bot-status-grid">
         <button type="button" class="bot-status-card" data-goto="maintrade">
@@ -2308,7 +2359,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       </div>
       <div class="ov-chip">
         <div class="ov-chip-label">Engine</div>
-        <div class="ov-chip-val" id="ov-engine" style="font-size:11px;"><span class="scan-pulse"></span>Live</div>
+        <div class="ov-chip-val" id="ov-engine" style="font-size:11px;"><span class="scan-pulse"></span>On</div>
       </div>
     </div>
 
@@ -2320,7 +2371,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <div class="trading-stat-val" id="pt-winrate">0%</div>
       </div>
       <div class="trading-stat">
-        <div class="trading-stat-label">Total P&L</div>
+        <div class="trading-stat-label">Paper P&L</div>
         <div class="trading-stat-val" id="pt-pnl">$0</div>
       </div>
       <div class="trading-stat">
@@ -2329,7 +2380,8 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       </div>
     </div>
     <div style="text-align:center;font-size:12px;color:var(--text2);margin-bottom:6px;">
-      Balance: <span id="pt-balance" style="color:var(--accent);font-weight:600;">$100,000</span>
+      Paper balance: <span id="pt-balance" style="color:var(--accent);font-weight:600;">$100,000</span>
+      <span style="font-size:9px;font-weight:700;margin-left:6px;padding:2px 6px;border-radius:6px;background:rgba(251,191,36,0.15);color:#fbbf24;border:1px solid rgba(251,191,36,0.3);">PAPER</span>
     </div>
 
     <!-- Risk Protections -->
@@ -2375,7 +2427,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <button class="tg-add-btn" style="background:rgba(239,68,68,0.2);color:var(--red);flex:1;" id="pause-trading-btn">⏸️ Pause 1hr</button>
         <button class="tg-add-btn" style="background:rgba(52,211,153,0.2);color:var(--green);flex:1;" id="resume-trading-btn">▶️ Resume</button>
       </div>
-      <div id="trading-status" style="font-size:11px;color:var(--green);text-align:center;">✅ Trading Active</div>
+      <div id="trading-status" style="font-size:11px;color:var(--green);text-align:center;">✅ Paper trading active</div>
     </div>
 
 
@@ -2450,7 +2502,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <div style="font-size:12px;font-weight:700;margin-bottom:10px;">⚙️ Settings</div>
 
         <div class="auto-trade-toggle" style="margin-bottom:10px;">
-          <div><div class="toggle-label">Auto Trading</div><div class="caller-stats">Opens trades automatically</div></div>
+          <div><div class="toggle-label">Auto Trading <span style="font-size:9px;color:#fbbf24;">PAPER</span></div><div class="caller-stats">Opens paper trades automatically</div></div>
           <div class="toggle-switch" id="auto-trade-toggle"></div>
         </div>
 
@@ -2576,16 +2628,16 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
             <span id="main-coin-counter" style="font-size:10px;color:var(--text2);">3/999 coins</span>
           </div>
           <div id="main-coin-selector" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">
-            <button class="coin-btn main-coin-btn" data-coin="BTC">₿ BTC</button>
-            <button class="coin-btn main-coin-btn" data-coin="ETH">Ξ ETH</button>
-            <button class="coin-btn main-coin-btn" data-coin="SOL">◎ SOL</button>
-            <button class="coin-btn main-coin-btn" data-coin="BNB">⬡ BNB</button>
-            <button class="coin-btn main-coin-btn" data-coin="XRP">✕ XRP</button>
-            <button class="coin-btn main-coin-btn" data-coin="DOGE">Ð DOGE</button>
-            <button class="coin-btn main-coin-btn" data-coin="AVAX">▲ AVAX</button>
-            <button class="coin-btn main-coin-btn" data-coin="LINK">⬡ LINK</button>
-            <button class="coin-btn main-coin-btn" data-coin="ARB">◆ ARB</button>
-            <button class="coin-btn main-coin-btn" data-coin="PEPE">🐸 PEPE</button>
+            <button class="coin-btn main-coin-btn" data-coin="BTC">BTC</button>
+            <button class="coin-btn main-coin-btn" data-coin="ETH">ETH</button>
+            <button class="coin-btn main-coin-btn" data-coin="SOL">SOL</button>
+            <button class="coin-btn main-coin-btn" data-coin="BNB">BNB</button>
+            <button class="coin-btn main-coin-btn" data-coin="XRP">XRP</button>
+            <button class="coin-btn main-coin-btn" data-coin="DOGE">DOGE</button>
+            <button class="coin-btn main-coin-btn" data-coin="AVAX">AVAX</button>
+            <button class="coin-btn main-coin-btn" data-coin="LINK">LINK</button>
+            <button class="coin-btn main-coin-btn" data-coin="ARB">ARB</button>
+            <button class="coin-btn main-coin-btn" data-coin="PEPE">PEPE</button>
           </div>
           <div style="display:flex;gap:6px;margin-bottom:4px;">
             <input class="tg-input" id="main-custom-coin-input" placeholder="Add coin e.g. BONK" style="margin:0;flex:1;text-transform:uppercase;">
@@ -2694,7 +2746,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <div style="font-size:12px;font-weight:700;margin-bottom:10px;">⚙️ Settings</div>
 
         <div class="auto-trade-toggle" style="margin-bottom:10px;">
-          <div><div class="toggle-label">Enable Day Trade Bot</div><div class="caller-stats">Fires at 00:05 UTC using Daily RSI</div></div>
+          <div><div class="toggle-label">Enable Day Trade Bot <span style="font-size:9px;color:#fbbf24;">PAPER</span></div><div class="caller-stats">Fires at 00:05 UTC using Daily RSI (paper)</div></div>
           <div class="toggle-switch" id="daily-trade-toggle"></div>
         </div>
 
@@ -2731,14 +2783,14 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
             <span id="day-coin-counter" style="font-size:10px;color:var(--text2);">3/999 coins</span>
           </div>
           <div id="day-coin-selector" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">
-            <button class="coin-btn day-coin-btn" data-coin="BTC">₿ BTC</button>
-            <button class="coin-btn day-coin-btn" data-coin="ETH">Ξ ETH</button>
-            <button class="coin-btn day-coin-btn" data-coin="SOL">◎ SOL</button>
-            <button class="coin-btn day-coin-btn" data-coin="BNB">⬡ BNB</button>
-            <button class="coin-btn day-coin-btn" data-coin="XRP">✕ XRP</button>
-            <button class="coin-btn day-coin-btn" data-coin="DOGE">Ð DOGE</button>
-            <button class="coin-btn day-coin-btn" data-coin="AVAX">▲ AVAX</button>
-            <button class="coin-btn day-coin-btn" data-coin="LINK">⬡ LINK</button>
+            <button class="coin-btn day-coin-btn" data-coin="BTC">BTC</button>
+            <button class="coin-btn day-coin-btn" data-coin="ETH">ETH</button>
+            <button class="coin-btn day-coin-btn" data-coin="SOL">SOL</button>
+            <button class="coin-btn day-coin-btn" data-coin="BNB">BNB</button>
+            <button class="coin-btn day-coin-btn" data-coin="XRP">XRP</button>
+            <button class="coin-btn day-coin-btn" data-coin="DOGE">DOGE</button>
+            <button class="coin-btn day-coin-btn" data-coin="AVAX">AVAX</button>
+            <button class="coin-btn day-coin-btn" data-coin="LINK">LINK</button>
           </div>
           <div style="display:flex;gap:6px;margin-bottom:4px;">
             <input class="tg-input" id="day-custom-coin-input" placeholder="Add coin e.g. BONK" style="margin:0;flex:1;text-transform:uppercase;">
@@ -2832,7 +2884,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <div style="font-size:12px;font-weight:700;margin-bottom:10px;">⚙️ Settings</div>
 
         <div class="auto-trade-toggle" style="margin-bottom:10px;">
-          <div><div class="toggle-label">Enable Scalp Trading</div><div class="caller-stats">Precision: 15m math → gates → AI veto</div></div>
+          <div><div class="toggle-label">Enable Scalp Trading <span style="font-size:9px;color:#fbbf24;">PAPER</span></div><div class="caller-stats">Precision: 15m math → gates → AI veto (paper)</div></div>
           <div class="toggle-switch" id="scalp-toggle"></div>
         </div>
 
@@ -2863,16 +2915,16 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
             <span id="scalp-coin-counter" style="font-size:10px;color:var(--text2);">3/999 coins</span>
           </div>
           <div id="scalp-coin-selector" style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;">
-            <button class="coin-btn scalp-coin-btn" data-coin="BTC">₿ BTC</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="ETH">Ξ ETH</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="SOL">◎ SOL</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="BNB">⬡ BNB</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="XRP">✕ XRP</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="DOGE">Ð DOGE</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="AVAX">▲ AVAX</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="LINK">⬡ LINK</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="ARB">◆ ARB</button>
-            <button class="coin-btn scalp-coin-btn" data-coin="PEPE">🐸 PEPE</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="BTC">BTC</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="ETH">ETH</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="SOL">SOL</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="BNB">BNB</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="XRP">XRP</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="DOGE">DOGE</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="AVAX">AVAX</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="LINK">LINK</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="ARB">ARB</button>
+            <button class="coin-btn scalp-coin-btn" data-coin="PEPE">PEPE</button>
           </div>
           <div style="display:flex;gap:6px;margin-bottom:4px;">
             <input class="tg-input" id="scalp-custom-coin-input" placeholder="Add coin e.g. BONK" style="margin:0;flex:1;text-transform:uppercase;">
@@ -2934,15 +2986,16 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       <!-- Spot Stats -->
       <div class="tg-section" style="margin-bottom:8px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <div style="font-size:12px;font-weight:700;">💼 Holdings</div>
+          <div style="font-size:12px;font-weight:700;">💼 Holdings <span style="font-size:9px;background:rgba(251,191,36,0.15);color:#fbbf24;border:1px solid rgba(251,191,36,0.3);border-radius:6px;padding:2px 6px;margin-left:4px;">TESTNET / PAPER</span></div>
           <button class="tg-add-btn" id="refresh-spot-btn" style="padding:4px 10px;font-size:11px;">Refresh</button>
         </div>
+        <div style="font-size:10px;color:var(--text2);margin-bottom:8px;">Spot buy/sell uses Binance testnet helpers — not mainnet.</div>
         <div id="spot-balances-list" style="font-size:12px;color:var(--text2);">Loading...</div>
       </div>
 
       <!-- Buy -->
       <div class="tg-section" style="margin-bottom:8px;">
-        <div style="font-size:12px;font-weight:700;margin-bottom:8px;">🟢 Market Buy</div>
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px;">🟢 Market Buy (testnet)</div>
         <div style="display:flex;gap:6px;margin-bottom:6px;">
           <select id="spot-buy-coin" class="tg-input" style="margin:0;flex:1;">
             <option value="BTC">BTC</option><option value="ETH">ETH</option>
@@ -2956,7 +3009,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
 
       <!-- Sell -->
       <div class="tg-section" style="margin-bottom:8px;">
-        <div style="font-size:12px;font-weight:700;margin-bottom:8px;">🔴 Market Sell</div>
+        <div style="font-size:12px;font-weight:700;margin-bottom:8px;">🔴 Market Sell (testnet)</div>
         <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
           <select id="spot-sell-coin" class="tg-input" style="margin:0;flex:1;min-width:80px;">
             <option value="BTC">BTC</option><option value="ETH">ETH</option>
@@ -3096,11 +3149,11 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       </div>
       <div id="wz-img-preview" style="display:none;font-size:10px;color:#34d399;margin-bottom:6px;"></div>
 
-      <div style="font-size:10px;font-weight:700;color:var(--text2);margin:6px 0 4px;">🌐 Domain (.com)</div>
+      <div style="font-size:10px;font-weight:700;color:var(--text2);margin:6px 0 4px;">🌐 Domain (.com) <span style="font-size:9px;color:#fbbf24;">SIMULATED</span></div>
       <div style="display:flex;gap:6px;margin-bottom:4px;align-items:center;flex-wrap:wrap;">
         <span style="font-size:11px;color:var(--text2);">Have your own domain?</span>
         <button class="tg-add-btn wz-dom-choice" id="wz-dom-yes" data-c="yes" style="font-size:11px;padding:4px 14px;">Yes</button>
-        <button class="tg-add-btn wz-dom-choice" id="wz-dom-no" data-c="no" style="font-size:11px;padding:4px 14px;">No — make me one</button>
+        <button class="tg-add-btn wz-dom-choice" id="wz-dom-no" data-c="no" style="font-size:11px;padding:4px 14px;">No — simulate one</button>
       </div>
       <input class="tg-input" id="wz-domain-own" placeholder="Paste your domain (e.g. mycoin.com)" style="display:none;margin:0 0 4px;font-size:11px;">
       <div id="wz-domain-out" style="display:none;font-size:10px;margin-bottom:6px;padding:8px;border-radius:8px;background:rgba(255,255,255,0.94);line-height:1.5;"></div>
@@ -3221,8 +3274,8 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     </div>
     <!-- ═══ AUTO-LAUNCH DESK — she runs the whole coin (PREMIUM) ═══ -->
     <div class="tg-section" style="margin-bottom:10px;padding:14px;border:1px solid rgba(124,58,237,0.35);background:linear-gradient(135deg,rgba(124,58,237,0.06),rgba(0,212,255,0.04));">
-      <div style="font-size:12px;font-weight:700;margin-bottom:2px;">🤖 Auto-Launch Desk <span style="font-size:9px;color:#a78bfa;border:1px solid #a78bfa;border-radius:6px;padding:1px 6px;margin-left:4px;">PREMIUM</span></div>
-      <div style="font-size:10px;color:var(--text2);margin-bottom:10px;">She builds the site, art, marketing, runs buybacks + growth, and you can edit everything while it's live. On-chain actions run in simulation until real wallet keys (Phase 4).</div>
+      <div style="font-size:12px;font-weight:700;margin-bottom:2px;">🤖 Auto-Launch Desk <span style="font-size:9px;color:#fbbf24;border:1px solid rgba(251,191,36,0.45);border-radius:6px;padding:1px 6px;margin-left:4px;">SIMULATED</span></div>
+      <div style="font-size:10px;color:var(--text2);margin-bottom:10px;">She builds the site, art, marketing, and runs buybacks + growth in simulation. On-chain / wallet actions stay simulated until real keys (Phase 4). Not a paid “premium” unlock.</div>
 
       <div style="display:flex;gap:6px;margin-bottom:8px;">
         <button class="tg-add-btn" id="ald-mode-auto" style="flex:1;background:linear-gradient(135deg,rgba(124,58,237,0.25),rgba(0,212,255,0.2));border-color:rgba(124,58,237,0.5);">⚡ One-Button Full Auto</button>
@@ -3333,7 +3386,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <label style="font-size:10px;display:block;margin-bottom:6px;"><input type="checkbox" id="ald-bb-autoapprove"> 🤖 Full auto — she buys back automatically every time a trigger hits (burner only)</label>
         <div style="display:flex;gap:6px;margin-bottom:8px;">
           <button class="tg-add-btn" id="ald-save" style="flex:1;font-size:11px;background:rgba(52,211,153,0.15);border-color:rgba(52,211,153,0.4);">💾 Save Changes</button>
-          <select class="tg-input" id="ald-status-set" style="margin:0;width:110px;font-size:10px;padding:3px;"><option value="live">▶️ Live</option><option value="paused">⏸️ Paused</option><option value="ended">⏹️ Ended</option></select>
+          <select class="tg-input" id="ald-status-set" style="margin:0;width:110px;font-size:10px;padding:3px;"><option value="live">▶️ Active (sim)</option><option value="paused">⏸️ Paused</option><option value="ended">⏹️ Ended</option></select>
         </div>
         <div style="font-size:10px;font-weight:700;margin-bottom:4px;">📜 Activity Log</div>
         <div id="ald-log" style="font-size:10px;color:var(--text2);max-height:120px;overflow-y:auto;line-height:1.5;"></div>
@@ -3783,10 +3836,11 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
 <!-- Limit Alert -->
       <div id="limit-alert" style="display:none;padding:8px;border-radius:8px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);margin-bottom:8px;">
         <div style="font-size:11px;color:var(--red);font-weight:600;margin-bottom:6px;" id="limit-alert-msg">Daily limit reached!</div>
+        <div style="font-size:10px;color:var(--text2);margin-bottom:6px;">Payments aren’t wired yet — paid day passes / upgrades won’t charge or unlock.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="tg-add-btn" id="buy-day-pass-btn" style="font-size:10px;padding:4px 10px;background:rgba(0,212,255,0.2);color:#00d4ff;">🎫 Day Pass $2</button>
-          <button class="tg-add-btn" id="buy-msg-pack-btn" style="font-size:10px;padding:4px 10px;background:rgba(52,211,153,0.2);color:var(--green);">📦 +500 msgs $5</button>
-          <button class="tg-add-btn" id="upgrade-plan-btn" style="font-size:10px;padding:4px 10px;">⬆️ Upgrade</button>
+          <button class="tg-add-btn" id="buy-day-pass-btn" style="font-size:10px;padding:4px 10px;background:rgba(148,163,184,0.15);color:var(--text2);opacity:0.7;" disabled title="Payments not wired">🎫 Day Pass — soon</button>
+          <button class="tg-add-btn" id="buy-msg-pack-btn" style="font-size:10px;padding:4px 10px;background:rgba(148,163,184,0.15);color:var(--text2);opacity:0.7;" disabled title="Payments not wired">📦 Voice pack — soon</button>
+          <button class="tg-add-btn" id="upgrade-plan-btn" style="font-size:10px;padding:4px 10px;opacity:0.7;" disabled title="Payments not wired">⬆️ Upgrade — soon</button>
         </div>
       </div>
 
@@ -3794,9 +3848,9 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       <div class="auto-trade-toggle">
         <div>
           <div style="font-size:11px;font-weight:600;">Auto-Extend</div>
-          <div style="font-size:10px;color:var(--text2);">Auto-charge when limit hit</div>
+          <div style="font-size:10px;color:var(--text2);">Would auto-charge when limit hit — disabled until payments are live</div>
         </div>
-        <div class="toggle-switch" id="auto-extend-toggle"></div>
+        <div class="toggle-switch" id="auto-extend-toggle" style="opacity:0.45;pointer-events:none;" title="Payments not wired"></div>
       </div>
     </div>
 
@@ -4002,20 +4056,21 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
 
     <!-- Subscription -->
     <div class="tg-section">
-      <div style="font-size:12px;font-weight:700;margin-bottom:8px;">💳 Subscription</div>
+      <div style="font-size:12px;font-weight:700;margin-bottom:8px;">💳 Subscription <span style="font-size:9px;color:#fbbf24;border:1px solid rgba(251,191,36,0.4);border-radius:6px;padding:1px 6px;margin-left:4px;">PAYMENTS OFF</span></div>
       <div style="padding:12px;background:var(--bg3);border-radius:10px;margin-bottom:8px;">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <div>
             <div style="font-size:14px;font-weight:800;" id="sub-tier-name">PRO</div>
-            <div style="font-size:10px;color:var(--text2);" id="sub-tier-price">$249/year</div>
+            <div style="font-size:10px;color:var(--text2);" id="sub-tier-price">Local tier (not billed)</div>
           </div>
-          <span id="sub-tier-badge" style="padding:4px 12px;border-radius:20px;font-size:11px;font-weight:700;background:rgba(0,212,255,0.2);color:#00d4ff;">ACTIVE</span>
+          <span id="sub-tier-badge" style="padding:4px 12px;border-radius:20px;font-size:11px;font-weight:700;background:rgba(148,163,184,0.2);color:var(--text2);">DEV</span>
         </div>
+        <div id="payments-wired-note" style="font-size:10px;color:var(--text2);margin-top:8px;line-height:1.4;">Stripe checkout isn’t connected. Upgrade / day-pass buttons stay disabled so nothing fake charges or unlocks.</div>
       </div>
       <div style="display:flex;flex-direction:column;gap:6px;">
-        <button class="tg-add-btn" style="background:rgba(251,191,36,0.15);color:#fbbf24;" id="btn-upgrade-degen" onclick="window._stripeLinks && window.open(window._stripeLinks.upgrade_degen)">⬆️ Upgrade to Degen</button>
-        <button class="tg-add-btn" style="background:rgba(0,212,255,0.1);color:#00d4ff;" id="btn-day-pass" onclick="window._stripeLinks && window.open(window._stripeLinks.day_pass)">🎫 Buy Day Pass</button>
-        <button class="tg-add-btn" style="background:rgba(52,211,153,0.1);color:var(--green);" id="btn-msg-pack" onclick="window._stripeLinks && window.open(window._stripeLinks.message_pack)">📦 Voice message pack</button>
+        <button class="tg-add-btn" style="background:rgba(148,163,184,0.12);color:var(--text2);opacity:0.75;" id="btn-upgrade-degen" disabled title="Payments not wired">⬆️ Upgrade — coming soon</button>
+        <button class="tg-add-btn" style="background:rgba(148,163,184,0.12);color:var(--text2);opacity:0.75;" id="btn-day-pass" disabled title="Payments not wired">🎫 Day Pass — coming soon</button>
+        <button class="tg-add-btn" style="background:rgba(148,163,184,0.12);color:var(--text2);opacity:0.75;" id="btn-msg-pack" disabled title="Payments not wired">📦 Voice pack — coming soon</button>
       </div>
     </div>
   </div>
@@ -4193,6 +4248,35 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
   
     <!-- Your Rules (she enforces these) -->
 </div>
+</div>
+
+<!-- PAGE 9 — AGENTS / MISSION BOARD -->
+<div class="page" id="page-9" style="display:none;">
+  <div style="overflow-y:auto;height:100%;padding:14px 16px 28px;max-width:760px;">
+    <div style="margin-bottom:14px;">
+      <div style="font-size:20px;font-weight:700;letter-spacing:-0.02em;">Agents</div>
+      <div style="font-size:12px;color:var(--text2);margin-top:4px;line-height:1.45;">
+        Type a goal (or ask her by voice). She plans, spawns specialist agents, and updates you here.
+        Research &amp; drafts run automatically — <b>send / apply always wait for your confirm</b>. She won’t submit apps or send mail alone.
+      </div>
+    </div>
+
+    <div class="tg-section" style="padding:14px;margin-bottom:12px;">
+      <div style="font-size:12px;font-weight:700;margin-bottom:8px;">New mission</div>
+      <textarea id="agent-mission-input" rows="3" placeholder="e.g. Research what CT is saying about SOL, then write me a short brief&#10;Find remote frontend jobs and draft a resume&#10;Draft an email to my landlord about the lease&#10;Apply to that product designer role (ask me before submitting)"
+        style="width:100%;box-sizing:border-box;resize:vertical;min-height:72px;padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:var(--bg2);color:var(--text);font-size:13px;line-height:1.45;font-family:inherit;"></textarea>
+      <div style="display:flex;gap:8px;margin-top:10px;align-items:center;flex-wrap:wrap;">
+        <button type="button" id="agent-mission-launch" class="tg-add-btn" style="padding:10px 18px;font-weight:700;">Launch mission</button>
+        <span id="agent-mission-hint" style="font-size:11px;color:var(--text3);">Auto: research · jobs · docs · drafts · Confirm: send · apply</span>
+      </div>
+    </div>
+
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <div style="font-size:12px;font-weight:700;">Live board</div>
+      <button type="button" id="agent-mission-refresh" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);font-size:11px;cursor:pointer;">Refresh</button>
+    </div>
+    <div id="agent-mission-list"><div style="color:var(--text3);font-size:12px;padding:16px 0;text-align:center;">No missions yet — type a goal above or ask her to do something.</div></div>
+  </div>
 </div>
 
 </div><!-- end pages-wrapper -->
@@ -4503,6 +4587,8 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
   </div>
 </div>
 
+<script src="./ui-icons.js"></script>
+<script src="./coin-icons.js"></script>
 <script src="./characters.js"></script>
 <script>
 /* Full app — only loads on demand (never blocks open) */
