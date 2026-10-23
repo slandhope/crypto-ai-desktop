@@ -34,6 +34,8 @@ process.stderr.write = (chunk, ...args) => {
 
 const { makeAnthropicShim, makeGroqShim, runGrokAgent: callGrokAgentApi } = require('./ai-proxy-client');
 const { shouldUseGrokResearch, detectGrokTask } = require('./grok-agent');
+const agentTools = require('./agent-tools');
+const agentMissions = require('./agent-missions');
 const groq      = makeGroqShim({ getIdToken: () => asukaAuth.getIdToken() });   // 🔐 routed via backend
 
 // ── Security: redact API keys/secrets from anything logged ──
@@ -81,6 +83,185 @@ const GAS_SPEND_FILE    = path.join(DATA_DIR, 'gas-spend.json');
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 }
+try { agentMissions.init(DATA_DIR); } catch (e) { console.warn('agent-missions init:', e.message); }
+
+function broadcastAgentMission(mission) {
+  try {
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+      dashboardWindow.webContents.send('agent-mission-update', mission);
+    }
+  } catch (_) {}
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('agent-mission-update', mission);
+    }
+  } catch (_) {}
+}
+agentMissions.bus.on('update', broadcastAgentMission);
+
+function getMissionDeps() {
+  return {
+    runGrok: async ({ query }) => runGrokResearchPipeline(query, { task: 'research' }),
+    findJobs: async ({ query, location }) => agentTools.findJobs({
+      query,
+      location,
+      runGrok: async ({ query: q }) => runGrokResearchPipeline(q, { task: 'research' }),
+    }),
+    draftJobApplication: async ({ role, notes }) => {
+      let userProfile = '';
+      try {
+        const mem = loadMemory();
+        const prof = getUserProfile?.() || {};
+        userProfile = [
+          mem?.name ? `Name: ${mem.name}` : '',
+          ...(prof.facts || []).slice(0, 20).map((f) => (typeof f === 'string' ? f : f?.text || '')),
+        ].filter(Boolean).join('\n');
+      } catch (_) {}
+      return agentTools.draftJobApplication({
+        anthropic,
+        model: CLAUDE_MODEL,
+        buildDocFile,
+        app,
+        shell: require('electron').shell,
+        recordWork: typeof recordWork === 'function' ? recordWork : null,
+        role: role || 'Role',
+        company: '',
+        notes: notes || '',
+        userProfile,
+      });
+    },
+    composeAndOpenDoc: async ({ request }) => {
+      const comp = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 2000,
+        system: 'Write a finished document for the user. Reply ONLY JSON: {"title":"short title","content":"full document text"}',
+        messages: [{ role: 'user', content: String(request || '') }],
+      });
+      let parsed;
+      try {
+        parsed = JSON.parse(comp.content[0].text.trim().replace(/```json|```/g, '').trim());
+      } catch {
+        return { ok: false, error: 'Could not draft document' };
+      }
+      return agentTools.draftPlainDoc({
+        app,
+        shell: require('electron').shell,
+        buildDocFile,
+        recordWork: typeof recordWork === 'function' ? recordWork : null,
+        title: parsed.title || 'Asuka document',
+        body: parsed.content || '',
+        kind: 'doc',
+      });
+    },
+    draftEmailFromGoal: async ({ goal }) => {
+      const res = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 900,
+        system: 'Draft an email from the user goal. Reply ONLY JSON: {"to":"","subject":"","body":"full email"}. Leave to empty if unknown. Do not send.',
+        messages: [{ role: 'user', content: String(goal || '') }],
+      });
+      let parsed;
+      try {
+        parsed = JSON.parse(res.content[0].text.trim().replace(/```json|```/g, '').trim());
+      } catch {
+        return { ok: false, error: 'Could not draft email' };
+      }
+      let body = String(parsed.body || '');
+      if (body.length > 1800) {
+        require('electron').clipboard.writeText(body);
+        body = body.slice(0, 1750) + '\n\n[full text on clipboard]';
+      }
+      const url = `mailto:${encodeURIComponent(parsed.to || '')}?subject=${encodeURIComponent(parsed.subject || '')}&body=${encodeURIComponent(body)}`;
+      const opened = await sec.safeOpenExternal(url);
+      if (!opened.ok) return { ok: false, error: opened.error || 'Could not open Mail' };
+      return { ok: true, subject: parsed.subject || '' };
+    },
+    planAgents: async ({ goal }) => {
+      const res = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 900,
+        system: `You are Asuka's Mission Lead. Break the user goal into 1-5 specialist agents.
+Reply ONLY JSON:
+{"agents":[{"name":"short name","action":"research|jobs|doc|draft_email|send_email|apply_job|advise","query":"what this agent should do","needsConfirm":false,"confirmPrompt":"optional ask for user"}]}
+
+Hybrid policy (C):
+- research, jobs, doc, draft_email, advise → needsConfirm false (auto-run)
+- send_email, apply_job → needsConfirm true (user must OK on Agents board)
+- Never invent actions outside the list
+- Prefer multiple agents when the goal has several parts (e.g. research THEN write doc)`,
+        messages: [{ role: 'user', content: String(goal || '') }],
+      });
+      try {
+        return JSON.parse(res.content[0].text.trim().replace(/```json|```/g, '').trim());
+      } catch {
+        return null;
+      }
+    },
+    planAndRun: async ({ goal, onStep }) => {
+      onStep?.('Planning how to help…', 20);
+      const planRes = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 700,
+        system: `You are Asuka's mission planner. Given a user goal, pick ONE best action and output ONLY JSON:
+{"action":"research"|"jobs"|"doc"|"email"|"advise","query":"refined task for that action","user_update":"one short status line"}
+Rules:
+- research = needs live web/X facts
+- jobs = find jobs / career listings
+- doc = create a written document/file
+- email = draft an email (never send)
+- advise = you can answer from reasoning alone (no tools)
+Never claim you applied to jobs or sent email.`,
+        messages: [{ role: 'user', content: String(goal || '') }],
+      });
+      let plan;
+      try {
+        plan = JSON.parse(planRes.content[0].text.trim().replace(/```json|```/g, '').trim());
+      } catch {
+        plan = { action: 'advise', query: goal, user_update: 'Working on your request…' };
+      }
+      onStep?.(plan.user_update || `Running ${plan.action}…`, 40);
+      const action = plan.action || 'advise';
+      const q = plan.query || goal;
+      const deps = getMissionDeps();
+      if (action === 'research') {
+        onStep?.('Research agent digging…', 55);
+        const text = await deps.runGrok({ query: q });
+        onStep?.('Wrapping up research…', 90);
+        return { summary: String(text).slice(0, 280), result: { text } };
+      }
+      if (action === 'jobs') {
+        onStep?.('Jobs agent searching…', 55);
+        const r = await deps.findJobs({ query: q });
+        onStep?.('Listings ready…', 90);
+        return { summary: String(r.raw || r.speak || '').slice(0, 280), result: r };
+      }
+      if (action === 'doc') {
+        onStep?.('Docs agent writing…', 55);
+        const r = await deps.composeAndOpenDoc({ request: q });
+        if (!r.ok) throw new Error(r.error || 'doc failed');
+        onStep?.('Document opened…', 90);
+        return { summary: `Document ready: ${r.path}`, result: r };
+      }
+      if (action === 'email') {
+        onStep?.('Mail agent drafting (won’t send)…', 55);
+        const r = await deps.draftEmailFromGoal({ goal: q });
+        if (!r.ok) throw new Error(r.error || 'email failed');
+        onStep?.('Draft opened in Mail…', 90);
+        return { summary: 'Email draft opened — review before sending.', result: r };
+      }
+      onStep?.('Writing your answer…', 70);
+      const ans = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 500,
+        system: buildSystemPrompt() + '\n\nComplete this mission for the user as Asuka. Be concrete. If you cannot fully do something (e.g. auto-apply, send email), say what you prepared instead.',
+        messages: [{ role: 'user', content: `Mission: ${goal}` }],
+      });
+      const text = ans.content[0]?.text || 'Done.';
+      return { summary: text.slice(0, 280), result: { text } };
+    },
+  };
+}
+
 
 // ─── JSON HELPERS ──────────────────────────────────────────────────────────
 
@@ -798,7 +979,9 @@ async function getCryptoPrice(query) {
     const data = await res.json();
     const coin = data[coinId];
     if (coin?.usd && await validatePrice(coin.usd, coinId)) {
-      const price = coin.usd >= 1 ? coin.usd.toLocaleString() : coin.usd.toFixed(8);
+      const price = coin.usd >= 1
+        ? coin.usd.toLocaleString('en-US', { maximumFractionDigits: 2 })
+        : coin.usd.toFixed(8);
       const change = coin.usd_24h_change?.toFixed(2);
       const dir = change > 0 ? 'up' : 'down';
       return `${coinId} is at $${price}, ${dir} ${Math.abs(change)}% in 24h ${change > 0 ? '📈' : '📉'}`;
@@ -821,7 +1004,9 @@ async function getCryptoPrice(query) {
       const price = parseFloat(data.lastPrice);
       if (await validatePrice(price, coinId)) {
         const change = parseFloat(data.priceChangePercent).toFixed(2);
-        const formatted = price >= 1 ? price.toLocaleString() : price.toFixed(8);
+        const formatted = price >= 1
+          ? price.toLocaleString('en-US', { maximumFractionDigits: 2 })
+          : price.toFixed(8);
         return `${coinId} is at $${formatted}, ${change > 0 ? 'up' : 'down'} ${Math.abs(change)}% in 24h ${change > 0 ? '📈' : '📉'}`;
       }
     }
@@ -2453,8 +2638,7 @@ async function startAlertMonitor() {
       const openSh = (sh.trades||[]).filter(t => t.status === 'open').slice(0, 6);
       let changed = false;
       for (const t of openSh) {
-        const raw = await getCryptoPrice(t.coin.toLowerCase()).catch(()=>null);
-        const px = parseFloat(String(raw||'').replace(/[^0-9.]/g,''));
+        const px = await getCoinPrice(t.coin);
         if (!px || !t.entry) continue;
         const lev = t.leverage || 1;
         const diff = t.direction === 'long' ? (px - t.entry) : (t.entry - px);
@@ -2467,6 +2651,16 @@ async function startAlertMonitor() {
     } catch(e){}
 
     checkEconCalendar();
+    // ── Scheduled agent missions (e.g. daily 9am crypto draft) ──
+    try {
+      const due = agentMissions.dueSchedules(new Date());
+      for (const m of due) {
+        agentMissions.runScheduledFire(m.id, getMissionDeps(), { reason: 'schedule' }).catch((e) => {
+          console.warn('scheduled mission:', e.message);
+        });
+      }
+    } catch (e) { console.warn('schedule check:', e.message); }
+
     // 🐦 X autonomous manager: scheduled posts + mention replies
     try {
       const xd = loadXMgr();
@@ -2536,13 +2730,37 @@ async function startAlertMonitor() {
       const compA = loadCompanion();
       const awayH = compA.flags.lastSeen ? (Date.now()-compA.flags.lastSeen)/36e5 : 0;
       if (awayH > 1 && Date.now()-(compA.flags.lastAwayText||0) > 3*36e5) {
-        const btcNow = parseFloat(String(await getCryptoPrice('btc').catch(()=>'')).replace(/[^0-9.]/g,'')) || 0;
-        const ref = compA.flags._btcRef || btcNow;
-        if (btcNow && ref && Math.abs(btcNow-ref)/ref > 0.03) {
-          compA.flags.lastAwayText = Date.now(); compA.flags._btcRef = btcNow; saveCompanion(compA);
-          const dir = btcNow > ref ? 'up' : 'down';
-          sendTelegramNotification(`💌 Asuka: BTC moved ${dir} ${(Math.abs(btcNow-ref)/ref*100).toFixed(1)}% while you were away (now $${Math.round(btcNow).toLocaleString()}). Also… come back soon 🌸`).catch(()=>{});
-        } else if (!compA.flags._btcRef && btcNow) { compA.flags._btcRef = btcNow; saveCompanion(compA); }
+        // Numeric price only — never parse the spoken getCryptoPrice sentence (that concatenates 24h % into the $)
+        const btcNow = await getCoinPrice('BTC');
+        const BTC_OK = (p) => Number.isFinite(p) && p >= 10000 && p <= 500000;
+        let ref = Number(compA.flags._btcRef);
+        if (!BTC_OK(ref)) {
+          if (BTC_OK(btcNow)) {
+            compA.flags._btcRef = btcNow;
+            saveCompanion(compA);
+          }
+          ref = BTC_OK(btcNow) ? btcNow : 0;
+        }
+        if (BTC_OK(btcNow) && BTC_OK(ref)) {
+          const pct = Math.abs(btcNow - ref) / ref * 100;
+          // Real multi-hour BTC moves are almost never >25% — junk refs used to spam "99% down"
+          if (pct >= 3 && pct <= 25) {
+            compA.flags.lastAwayText = Date.now();
+            compA.flags._btcRef = btcNow;
+            saveCompanion(compA);
+            const dir = btcNow > ref ? 'up' : 'down';
+            const priceStr = Math.round(btcNow).toLocaleString('en-US');
+            sendTelegramNotification(`💌 Asuka: BTC moved ${dir} ${pct.toFixed(1)}% while you were away (now $${priceStr}). Also… come back soon 🌸`).catch(()=>{});
+          } else if (pct > 25) {
+            // Reset corrupt baseline without alarming
+            compA.flags._btcRef = btcNow;
+            saveCompanion(compA);
+          } else {
+            // Quiet drift — keep ref fresh so we don't fire on cumulative tiny moves later
+            compA.flags._btcRef = btcNow;
+            saveCompanion(compA);
+          }
+        }
       }
     } catch(e) {}
 
@@ -2708,15 +2926,73 @@ function getGrokMemoryContext(query) {
 
 async function runGrokResearchPipeline(query, { task, context } = {}) {
   const memCtx = context != null ? context : getGrokMemoryContext(query);
-  const resp = await callGrokAgentApi({
-    getIdToken: () => asukaAuth.getIdToken(),
-    query,
-    task: task || detectGrokTask(query),
-    context: memCtx,
+  try {
+    const resp = await callGrokAgentApi({
+      getIdToken: () => asukaAuth.getIdToken(),
+      query,
+      task: task || detectGrokTask(query),
+      context: memCtx,
+    });
+    const text = (resp.text || '').trim();
+    if (!text) throw new Error('grok_empty_response');
+    return text;
+  } catch (e) {
+    // Proxy/Grok down (HTML 502, missing route, no XAI key) → local research fallback
+    if (e.code === 'INSUFFICIENT_CREDITS' || e.message === 'not signed in') throw e;
+    console.warn('Grok research unavailable, using local fallback:', e.message);
+    return await runLocalResearchFallback(query, { context: memCtx });
+  }
+}
+
+/** Local research when /ai/grok-agent is down — news + prices + Claude. */
+async function runLocalResearchFallback(query, { context = '' } = {}) {
+  const [news, btc, eth, fg, dom] = await Promise.all([
+    getCryptoNews().catch(() => null),
+    getCryptoPrice('btc').catch(() => null),
+    getCryptoPrice('eth').catch(() => null),
+    getFearGreed().catch(() => null),
+    getDominance().catch(() => null),
+  ]);
+  const res = await anthropic.messages.create({
+    model: CLAUDE_MODEL,
+    max_tokens: 700,
+    system: `You are a silent research agent. Write a dense FACT BRIEF only (no persona).
+Use the live market/news data provided. If data is thin, say what's missing — do not invent headlines.
+2-8 short bullets or short paragraphs.`,
+    messages: [{
+      role: 'user',
+      content: [
+        context ? `User context:\n${String(context).slice(0, 3000)}\n` : '',
+        `Task: ${query}`,
+        '',
+        'LIVE DATA:',
+        `BTC: ${btc || 'n/a'}`,
+        `ETH: ${eth || 'n/a'}`,
+        `Fear & Greed: ${fg || 'n/a'}`,
+        `Dominance: ${dom || 'n/a'}`,
+        `Headlines: ${news || 'none fetched'}`,
+      ].filter(Boolean).join('\n'),
+    }],
   });
-  const text = (resp.text || '').trim();
-  if (!text) throw new Error('grok_empty_response');
-  return text;
+  const text = (res.content[0]?.text || '').trim();
+  if (!text) throw new Error('research_fallback_empty');
+  return text + '\n\n(Note: live web/X agent was offline — brief built from local news + market feeds.)';
+}
+
+
+/** Grok digs → Claude speaks as Asuka (never return raw Grok voice to the user). */
+async function speakGrokResearchAsAsuka(userText) {
+  const facts = await runGrokResearchPipeline(userText);
+  const res = await anthropic.messages.create({
+    model: 'claude-haiku-4-5-20251001',
+    max_tokens: 280,
+    system: buildSystemPrompt() + '\n\nYou received a live research brief. Answer the user as Asuka in 2-4 short spoken sentences using ONLY those facts. Never mention Grok, tools, credits, or that you researched.',
+    messages: [{
+      role: 'user',
+      content: `User said: ${userText}\n\nResearch brief:\n${facts}`,
+    }],
+  });
+  return (res.content[0]?.text || '').trim() || facts;
 }
 
 async function routeCommand(userText) {
@@ -2801,10 +3077,30 @@ async function routeCommand(userText) {
     return `${activeBook.name} is loaded — say "Page 1" and we'll begin!`;
   }
 
-  // ── GROK AGENT — live web / X / code research (25 credits via server) ───
+  // ── AGENT MISSIONS — "do this for me" → spawn agents, track on Agents tab ──
+  if (agentMissions.shouldSpawnMission(userText)) {
+    try {
+      const r = agentMissions.createMission({
+        goal: userText,
+        source: 'chat',
+        autoStart: true,
+        deps: getMissionDeps(),
+      });
+      if (r?.ok && r.mission) {
+        if (r.scheduled) {
+          return `Got it — scheduled on the Agents tab (${agentMissions.scheduleLabel(r.mission.schedule)}). I'm also running the first draft now so you can see it. After that I'll create a fresh one every day at that time.`;
+        }
+        return `On it — I spawned a mission with specialist agents. Watch live progress on the Agents tab (they’ll pause and ask you to confirm before sending/applying). Mission: ${r.mission.goal.slice(0, 100)}`;
+      }
+    } catch (e) {
+      console.warn('mission spawn:', e.message);
+    }
+  }
+
+  // ── GROK AGENT (silent) → Claude speaks as Asuka (25 credits via server) ──
   if (shouldUseGrokResearch(userText)) {
     try {
-      return await runGrokResearchPipeline(userText);
+      return await speakGrokResearchAsAsuka(userText);
     } catch (e) {
       if (e.code === 'INSUFFICIENT_CREDITS') {
         return 'Deep research costs 25 credits per run — top up in settings, or ask something simpler!';
@@ -5039,14 +5335,111 @@ ipcMain.handle('claude-query', async (e, query) => {
 ipcMain.handle('grok-research', async (e, { query, task, context } = {}) => {
   try {
     const q = query || '';
-    if (!q.trim()) return 'What should I research?';
-    return await runGrokResearchPipeline(q, { task, context });
+    if (!q.trim()) return 'Ask what they want researched, then call again.';
+    const facts = await runGrokResearchPipeline(q, { task, context });
+    // Gemini speaks — wrap as brief so she doesn't sound like a different bot
+    return agentTools.wrapResearchForVoice(facts);
   } catch (err) {
-    if (err.code === 'INSUFFICIENT_CREDITS') return 'Out of credits for deep research (25/run). Top up in settings!';
-    if (err.message === 'not signed in') return 'Sign in to use live web research.';
+    if (err.code === 'INSUFFICIENT_CREDITS') return 'Out of credits for deep research (25/run). Tell them warmly to top up in settings.';
+    if (err.message === 'not signed in') return 'They need to sign in for live web research — say that briefly.';
     console.error('Grok research error:', err.message);
-    return 'Research failed — try again in a minute.';
+    return 'Research failed — apologize briefly and offer to try again.';
   }
+});
+
+ipcMain.handle('agent-find-jobs', async (e, { query, location } = {}) => {
+  try {
+    const r = await agentTools.findJobs({
+      query,
+      location,
+      runGrok: async ({ query: q }) => runGrokResearchPipeline(q, { task: 'research' }),
+    });
+    return r.speak || r.error || 'No results.';
+  } catch (err) {
+    if (err.code === 'INSUFFICIENT_CREDITS') return 'Job search uses research credits — tell them to top up.';
+    if (err.message === 'not signed in') return 'Sign in needed for live job search.';
+    console.error('agent-find-jobs:', err.message);
+    return 'Job search failed — apologize briefly.';
+  }
+});
+
+ipcMain.handle('agent-draft-job-application', async (e, { role, company, notes } = {}) => {
+  try {
+    let userProfile = '';
+    try {
+      const mem = loadMemory();
+      const prof = getUserProfile?.() || {};
+      userProfile = [
+        mem?.name ? `Name: ${mem.name}` : '',
+        ...(prof.facts || []).slice(0, 20).map((f) => (typeof f === 'string' ? f : f?.text || '')),
+      ].filter(Boolean).join('\n');
+    } catch (_) {}
+    const r = await agentTools.draftJobApplication({
+      anthropic,
+      model: CLAUDE_MODEL || 'claude-sonnet-4-6',
+      buildDocFile,
+      app,
+      shell: require('electron').shell,
+      recordWork: typeof recordWork === 'function' ? recordWork : null,
+      role,
+      company,
+      notes,
+      userProfile,
+    });
+    return r.speak || r.error || 'Draft failed.';
+  } catch (err) {
+    console.error('agent-draft-job-application:', err.message);
+    return 'Could not draft the application pack — apologize briefly.';
+  }
+});
+
+// ── Agent Missions board (type a goal → spawn agent → live updates) ──
+ipcMain.handle('agent-mission-create', async (e, { goal, source } = {}) => {
+  try {
+    const r = agentMissions.createMission({
+      goal,
+      source: source || 'ui',
+      autoStart: true,
+      deps: getMissionDeps(),
+    });
+    return r;
+  } catch (err) {
+    console.error('agent-mission-create:', err.message);
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('agent-mission-list', async () => {
+  try { return { ok: true, missions: agentMissions.listMissions({ limit: 40 }) }; }
+  catch (err) { return { ok: false, missions: [], error: err.message }; }
+});
+
+ipcMain.handle('agent-mission-get', async (e, { id } = {}) => {
+  const m = agentMissions.getMission(id);
+  return m ? { ok: true, mission: m } : { ok: false, error: 'not_found' };
+});
+
+ipcMain.handle('agent-mission-cancel', async (e, { id } = {}) => {
+  try { return agentMissions.cancelMission(id); }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+
+ipcMain.handle('agent-mission-confirm', async (e, { id, approved } = {}) => {
+  try {
+    const r = await agentMissions.confirmMission(id, { approved: !!approved });
+    if (r?.needResume) {
+      setImmediate(() => agentMissions.runMission(id, getMissionDeps()).catch(() => {}));
+    }
+    return r;
+  } catch (err) {
+    console.error('agent-mission-confirm:', err.message);
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle('agent-mission-status-speak', async (e, { id } = {}) => {
+  const m = id ? agentMissions.getMission(id) : agentMissions.listMissions({ limit: 1 })[0];
+  return agentMissions.speakableStatus(m);
 });
 
 // Market data handler
@@ -5479,15 +5872,27 @@ async function _fetchWithRetry(url, opts, timeout) {
   return null;
 }
 
-ipcMain.handle('get-wallet-data', async (e, addr, chain) => {
-  try {
-    const key = process.env.MORALIS_API_KEY;
-    if (!key) return null;
+function chainKeyFromWc(chainId, address) {
+  const addr = String(address || '');
+  if (!/^0x/i.test(addr) && addr.length >= 32) return 'sol';
+  const id = String(chainId || '');
+  const n = id.includes(':') ? id.split(':')[1] : id;
+  const map = { '1': 'eth', '56': 'bsc', '137': 'polygon', '42161': 'arbitrum', '8453': 'base' };
+  return map[String(n)] || 'eth';
+}
 
-    // 60s cache — repeat visits are INSTANT, no Moralis hammering
-    const ck = `${addr}|${chain}`;
-    const cached = _walletCache[ck];
-    if (cached && Date.now() - cached.ts < 60000) return cached.data;
+/** Shared wallet portfolio fetch (Moralis). Used by Home balances + manage wallets. */
+async function fetchWalletPortfolio(addr, chain = 'eth') {
+  const address = String(addr || '').trim();
+  if (!address) return null;
+  const key = process.env.MORALIS_API_KEY || loadSettings().moralisKey || '';
+  if (!key) return { tokens: [], txns: [], totalUsd: null, error: 'no_moralis_key', address, chain };
+
+  const ck = `${address}|${chain}`;
+  const cached = _walletCache[ck];
+  if (cached && Date.now() - cached.ts < 60000) return { ...cached.data, address, chain };
+
+  try {
     const chainMap = { eth: '0x1', bsc: '0x38', polygon: '0x89', arbitrum: '0xa4b1', base: '0x2105', sol: 'mainnet' };
     const nativeSymbols = { eth: 'ETH', bsc: 'BNB', polygon: 'MATIC', arbitrum: 'ETH', base: 'ETH', sol: 'SOL' };
     const chainId = chainMap[chain] || '0x38';
@@ -5496,65 +5901,68 @@ ipcMain.handle('get-wallet-data', async (e, addr, chain) => {
     let tokens = [], txns = [], totalUsd = 0;
 
     if (isSol) {
-      const res = await _fetchWithRetry(`https://solana-gateway.moralis.io/account/mainnet/${addr}/portfolio`, { headers: { 'X-API-Key': key } }, 8000);
+      const res = await _fetchWithRetry(`https://solana-gateway.moralis.io/account/mainnet/${address}/portfolio`, { headers: { 'X-API-Key': key } }, 8000);
       const data = res ? await res.json() : {};
       tokens = (data?.tokens || []).map(t => ({
         symbol: t.symbol, balance: t.amount, usdValue: t.usdValue || 0
       }));
-      totalUsd = data?.totalUsd || 0;
+      totalUsd = Number(data?.totalUsd || 0);
     } else {
-      // Get native balance + ERC20 tokens + transactions
+      // Prefer net-worth for a single honest USD total
+      try {
+        const nw = await _fetchWithRetry(
+          `https://deep-index.moralis.io/api/v2.2/wallets/${address}/net-worth?chains=${chainId}&exclude_spam=true&exclude_unverified_contracts=true`,
+          { headers: { 'X-API-Key': key } },
+          8000
+        );
+        if (nw) {
+          const nwData = await nw.json();
+          const v = parseFloat(nwData?.total_networth_usd || nwData?.totalUsd || 0);
+          if (Number.isFinite(v) && v >= 0) totalUsd = v;
+        }
+      } catch (_) {}
+
       const [nativeRes, tokensRes, txnsRes] = await Promise.all([
-        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${addr}/balance?chain=${chainId}`, { headers: { 'X-API-Key': key } }, 8000),
-        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${addr}/erc20?chain=${chainId}&limit=20`, { headers: { 'X-API-Key': key } }, 8000),
-        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${addr}?chain=${chainId}&limit=5`, { headers: { 'X-API-Key': key } }, 8000)
+        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${address}/balance?chain=${chainId}`, { headers: { 'X-API-Key': key } }, 8000),
+        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${address}/erc20?chain=${chainId}&limit=20`, { headers: { 'X-API-Key': key } }, 8000),
+        _fetchWithRetry(`https://deep-index.moralis.io/api/v2.2/${address}?chain=${chainId}&limit=5`, { headers: { 'X-API-Key': key } }, 8000)
       ]);
 
       const nativeData = nativeRes ? await nativeRes.json() : {};
       const tokensData = tokensRes ? await tokensRes.json() : {};
       const txnsData = txnsRes ? await txnsRes.json() : {};
 
-      // Native balance (BNB/ETH/MATIC)
       const nativeBal = parseFloat(nativeData?.balance || 0) / 1e18;
       const nativeSymbol = nativeSymbols[chain] || 'ETH';
-
-      // Get native price
       let nativePrice = 0;
       try {
-        const priceStr = await getCryptoPrice(nativeSymbol.toLowerCase());
-        const priceMatch = priceStr?.match(/[\$]?([\d,]+\.?\d*)/);
-        if (priceMatch) nativePrice = parseFloat(priceMatch[1].replace(',', ''));
-      } catch(e) {}
-
+        const p = await getCoinPrice(nativeSymbol);
+        if (p) nativePrice = p;
+      } catch (_) {}
       const nativeUsd = nativeBal * nativePrice;
-
       if (nativeBal > 0.0001) {
-        tokens.push({
-          symbol: nativeSymbol,
-          balance: nativeBal,
-          usdValue: nativeUsd
-        });
-        totalUsd += nativeUsd;
+        tokens.push({ symbol: nativeSymbol, balance: nativeBal, usdValue: nativeUsd });
       }
 
-      // ERC20 tokens
       const erc20 = (tokensData?.result || []).map(t => ({
         symbol: t.symbol,
         balance: parseFloat(t.balance) / Math.pow(10, parseInt(t.decimals) || 18),
         usdValue: parseFloat(t.usd_value || t.usdValue || 0)
       })).filter(t => t.balance > 0);
-
       tokens = tokens.concat(erc20);
-      totalUsd += erc20.reduce((s, t) => s + t.usdValue, 0);
 
-      // Transactions — deduplicate by hash
+      // If net-worth failed, sum token USD (native + erc20 with prices)
+      if (!(totalUsd > 0)) {
+        totalUsd = tokens.reduce((s, t) => s + (Number(t.usdValue) || 0), 0);
+      }
+
       const seenHashes = new Set();
       txns = (txnsData?.result || []).filter(t => {
         if (seenHashes.has(t.hash)) return false;
         seenHashes.add(t.hash);
         return true;
       }).map(t => ({
-        type: t.from_address?.toLowerCase() === addr.toLowerCase() ? 'send' : 'receive',
+        type: t.from_address?.toLowerCase() === address.toLowerCase() ? 'send' : 'receive',
         amount: parseFloat(t.value) / 1e18,
         symbol: nativeSymbol,
         date: new Date(t.block_timestamp).toLocaleDateString(),
@@ -5562,20 +5970,111 @@ ipcMain.handle('get-wallet-data', async (e, addr, chain) => {
       }));
     }
 
-    // Filter obvious spam: zero-USD tokens with absurd balances (airdrop scam pattern)
     tokens = tokens.filter(t => !(t.usdValue === 0 && t.balance > 1e9));
-    // Sort by value — real holdings first
     tokens.sort((a, b) => (b.usdValue || 0) - (a.usdValue || 0));
 
-    const out = { tokens, txns, totalUsd, fetchedAt: Date.now() };
-    _walletCache[`${addr}|${chain}`] = { data: out, ts: Date.now() };
+    const out = { tokens, txns, totalUsd: Number(totalUsd) || 0, fetchedAt: Date.now(), address, chain };
+    _walletCache[ck] = { data: out, ts: Date.now() };
     return out;
-  } catch(e) {
+  } catch (e) {
     console.error('Wallet data error:', e.message);
-    // Return last good data instead of null — no more flickering to zero
-    const stale = _walletCache[`${addr}|${chain}`];
-    return stale ? { ...stale.data, stale: true } : null;
+    const stale = _walletCache[ck];
+    return stale ? { ...stale.data, stale: true, address, chain } : { tokens: [], txns: [], totalUsd: null, error: e.message, address, chain };
   }
+}
+
+ipcMain.handle('get-wallet-data', async (e, addr, chain) => fetchWalletPortfolio(addr, chain || 'eth'));
+
+/** Home screen: separate paper / exchange / WalletConnect / tracked wallets — never merged. */
+ipcMain.handle('get-home-balances', async () => {
+  const pd = loadPaperTrades();
+  const settings = loadSettings();
+  const paperBal = Number(pd.balance != null && pd.balance > 0 ? pd.balance : PAPER_BALANCE);
+
+  const out = {
+    paper: {
+      balance: paperBal,
+      totalPnl: pd.stats?.totalPnl || 0,
+      wins: pd.stats?.wins || 0,
+      losses: pd.stats?.losses || 0,
+      open: (pd.trades || []).filter(t => t.status === 'open').length,
+      label: 'Paper trading',
+    },
+    exchange: null,
+    wallet: null,
+    tracked: [],
+  };
+
+  if (isBinanceTestnet()) {
+    try {
+      const account = await Promise.race([
+        binanceTestnetRequest('GET', '/fapi/v2/account', {}),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 4000)),
+      ]);
+      out.exchange = {
+        venue: 'binance_testnet',
+        label: 'Binance testnet',
+        balance: parseFloat(Number(account?.totalWalletBalance || 0).toFixed(2)),
+        unrealizedPnl: parseFloat(Number(account?.totalUnrealizedProfit || 0).toFixed(2)),
+        connected: true,
+      };
+    } catch (_) {
+      out.exchange = { venue: 'binance_testnet', label: 'Binance testnet', balance: null, connected: false, note: 'keys set — unreachable' };
+    }
+  }
+
+  try {
+    const live = wcBridge.getStatus();
+    let address = null;
+    let liveWc = false;
+    let chainId = null;
+    let provider = null;
+    if (live?.live && live.address) {
+      address = live.address;
+      liveWc = true;
+      chainId = live.chainId;
+      provider = live.peer || 'walletconnect';
+    } else if (settings.connectedWallet) {
+      address = settings.connectedWallet;
+      chainId = settings.walletConnectChain || null;
+      provider = settings.connectedWalletProvider || 'linked';
+    }
+    if (address) {
+      const chain = chainKeyFromWc(chainId, address);
+      const port = await fetchWalletPortfolio(address, chain);
+      out.wallet = {
+        live: liveWc,
+        address,
+        chain,
+        provider,
+        balance: port?.totalUsd != null ? Number(port.totalUsd) : null,
+        tokens: (port?.tokens || []).slice(0, 8),
+        error: port?.error || null,
+        stale: !!port?.stale,
+        label: liveWc ? 'WalletConnect' : 'Linked wallet',
+      };
+    }
+  } catch (e) {
+    out.wallet = { live: false, balance: null, error: e.message, label: 'Wallet' };
+  }
+
+  const tracked = Array.isArray(settings.wallets) ? settings.wallets : [];
+  for (const w of tracked.slice(0, 5)) {
+    try {
+      const port = await fetchWalletPortfolio(w.address, w.chain || 'eth');
+      out.tracked.push({
+        label: w.label || 'Wallet',
+        address: w.address,
+        chain: w.chain || 'eth',
+        balance: port?.totalUsd != null ? Number(port.totalUsd) : null,
+        error: port?.error || null,
+      });
+    } catch (_) {
+      out.tracked.push({ label: w.label || 'Wallet', address: w.address, balance: null });
+    }
+  }
+
+  return out;
 });
 
 ipcMain.handle('add-voice-journal', async (e, text, coin) => {
@@ -5653,10 +6152,11 @@ ipcMain.handle('process-voice-input-text', async (e, text, cameraFrame) => {
         const config = loadUserConfig();
         return {
           success: true,
-          reply: `You've reached your daily voice limit (${voiceCheck.limit} messages). Get a day pass for $2 or upgrade your plan!`,
+          reply: `You've reached your daily voice limit (${voiceCheck.limit} messages). Paid day passes and upgrades aren't available yet — try again after the daily reset.`,
           base64Audio: null,
           limitReached: true,
-          stripeLinks: STRIPE_LINKS
+          paymentsWired: pricing.paymentsWired(),
+          stripeLinks: pricing.paymentsWired() ? STRIPE_LINKS : {}
         };
       }
     }
@@ -8447,18 +8947,36 @@ function savePaperTrades(d) {
 
 // Open a new paper trade
 
-// Numeric price helper — wraps getCryptoPrice string output (15s cache)
+// Numeric price helper — prefer live ticker number (not spoken sentence parsing)
 const _priceCache = {};
 async function getCoinPrice(coin) {
   try {
     const key = String(coin).toUpperCase();
     const c = _priceCache[key];
     if (c && Date.now() - c.ts < 15000) return c.p;
+
+    const binanceMap = {
+      BTC: 'BTCUSDT', ETH: 'ETHUSDT', SOL: 'SOLUSDT', BNB: 'BNBUSDT',
+      AVAX: 'AVAXUSDT', XRP: 'XRPUSDT', DOGE: 'DOGEUSDT', LINK: 'LINKUSDT',
+      ARB: 'ARBUSDT', PEPE: 'PEPEUSDT', ADA: 'ADAUSDT', LTC: 'LTCUSDT',
+    };
+    const symbol = binanceMap[key] || `${key}USDT`;
+    try {
+      const res = await fetchT(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
+      const data = await res.json();
+      const p = parseFloat(data.price);
+      if (Number.isFinite(p) && p > 0) {
+        _priceCache[key] = { p, ts: Date.now() };
+        return p;
+      }
+    } catch (_) {}
+
+    // Fallback: parse spoken getCryptoPrice string (en-US formatted)
     const priceStr = await getCryptoPrice(String(coin).toLowerCase());
-    const m = priceStr?.match(/[\$]?([\d,]+\.?\d*)/);
+    const m = priceStr?.match(/\$([\d,]+(?:\.\d+)?)/);
     if (!m) return null;
     const p = parseFloat(m[1].replace(/,/g, ''));
-    if (!isNaN(p)) _priceCache[String(coin).toUpperCase()] = { p, ts: Date.now() };
+    if (!isNaN(p) && p > 0) _priceCache[key] = { p, ts: Date.now() };
     return isNaN(p) ? null : p;
   } catch(e) { return null; }
 }
@@ -12263,6 +12781,9 @@ ipcMain.handle('buy-coins', (e, { packId }) => {
       return { success: false, error: 'payments_not_wired', message: 'Purchases coming soon' };
     }
   } catch (_) {}
+  if (pricing.paymentsWired()) {
+    return { success: false, error: 'checkout_required', message: 'Open checkout to buy coins' };
+  }
   const pack = COIN_PACKS.find(p => p.id === packId);
   if (!pack) return { success: false };
   const d = loadCare();
@@ -14635,16 +15156,21 @@ function formatPrecisionNightlyText(board, paperSlice) {
     .join('\n');
 
   const p = paperSlice || {};
-  return `📊 NIGHTLY PRECISION LAB
-${new Date().toISOString().slice(0, 10)} UTC
-
-Paper today:
+  const bal = (p.balance != null && p.balance > 0) ? p.balance : PAPER_BALANCE;
+  const quiet = !(p.tradeCount > 0);
+  const paperBlock = quiet
+    ? `Paper today: quiet — no closed paper trades.
+💰 bal $${Number(bal).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+    : `Paper today:
 ✅ ${p.wins || 0} / ❌ ${p.losses || 0} · WR ${p.winRate != null ? p.winRate + '%' : '—'}
-💰 P&L ${p.totalPnl >= 0 ? '+' : ''}$${(p.totalPnl || 0).toFixed(2)} · bal $${(p.balance || 0).toFixed(2)}
+💰 P&L ${p.totalPnl >= 0 ? '+' : ''}$${(p.totalPnl || 0).toFixed(2)} · bal $${Number(bal).toLocaleString('en-US', { maximumFractionDigits: 2 })}
 ${p.best ? `🏆 Best: ${p.best}` : ''}
-${p.worst ? `💀 Worst: ${p.worst}` : ''}
+${p.worst ? `💀 Worst: ${p.worst}` : ''}`;
 
-Precision:
+  const precisionQuiet = !(t.resolved > 0) && !(t.structuredShadows > 0);
+  const precisionBlock = precisionQuiet
+    ? `Precision: still warming up — no resolved setups yet. Gates collect in the background; ignore empty WR until holdout n≥10.`
+    : `Precision:
 Resolved ${t.resolved || 0} · structured ${t.structuredShadows || 0}
 ${holdLine}
 In-sample WR: ${t.inSampleWinRate != null ? t.inSampleWinRate + '%' : '—'} (${t.inSample || 0})
@@ -14659,6 +15185,13 @@ Blocked by:
 ${blocked || '• none'}
 
 Rule: only trust holdout when n≥10. Dead expectancy (E≤0) gets sized down / killed.`;
+
+  return `📊 NIGHTLY PRECISION LAB
+${new Date().toISOString().slice(0, 10)} UTC
+
+${paperBlock}
+
+${precisionBlock}`;
 }
 
 async function sendDailyTradeSummary() {
@@ -14685,7 +15218,7 @@ async function sendDailyTradeSummary() {
       losses: losses.length,
       winRate,
       totalPnl,
-      balance: pd.balance || 0,
+      balance: (pd.balance != null && pd.balance > 0) ? pd.balance : PAPER_BALANCE,
       best: bestTrade ? `${bestTrade.coin} ${bestTrade.direction?.toUpperCase()} +$${Number(bestTrade.pnl).toFixed(2)}` : null,
       worst: worstTrade ? `${worstTrade.coin} ${worstTrade.direction?.toUpperCase()} $${Number(worstTrade.pnl).toFixed(2)}` : null,
       tradeCount: todayTrades.length
@@ -15643,12 +16176,11 @@ function trackUsage(type) {
 
 async function sendLimitNotification(type, pct, check) {
   let msg = '';
-  if (pct >= 100) msg = `🛑 Daily Voice Limit Reached!
-Used: ${check.used}/${check.limit}
-Day Pass ($2): ${STRIPE_LINKS.day_pass}
-+500 Messages ($5): ${STRIPE_LINKS.message_pack}`;
-  else if (pct >= 90) msg = `⚠️ Voice Almost Full!
-${check.remaining} remaining today`;
+  if (pct >= 100) {
+    msg = pricing.paymentsWired()
+      ? `🛑 Daily Voice Limit Reached!\nUsed: ${check.used}/${check.limit}\nDay Pass: ${STRIPE_LINKS.day_pass || '—'}\n+500 Messages: ${STRIPE_LINKS.message_pack || '—'}`
+      : `🛑 Daily Voice Limit Reached!\nUsed: ${check.used}/${check.limit}\nPayments aren't wired yet — no checkout link.`;
+  } else if (pct >= 90) msg = `⚠️ Voice Almost Full!\n${check.remaining} remaining today`;
   else if (pct >= 70) msg = `📊 Voice Update: ${check.used}/${check.limit} used today`;
   if (msg) await sendTelegramNotification(msg).catch(() => {});
 }
@@ -15656,6 +16188,7 @@ ${check.remaining} remaining today`;
 async function handleAutoExtend(type) {
   const config = loadUserConfig();
   if (!config.auto_extend) return false;
+  if (!pricing.paymentsWired()) return false;
   if (type === 'voice') {
     config.extra_voice = (config.extra_voice || 0) + 100;
     saveUserConfig(config);
@@ -15731,17 +16264,21 @@ ipcMain.handle('get-usage-stats', () => {
   const limit = tier.voice_per_day + (config.extra_voice||0);
   const used = usage.voice || 0;
   const addons = PRICE_ADDONS || {};
+  const wired = pricing.paymentsWired();
+  const links = wired ? STRIPE_LINKS : {};
   return {
     usage, config, tier,
     tierName: config.tier,
+    paymentsWired: wired,
     limits: {
       voice: { used, limit, pct: limit >= 999999 ? 0 : Math.round(used/limit*100), remaining: Math.max(0,limit-used) }
     },
-    stripeLinks: STRIPE_LINKS,
+    stripeLinks: links,
     pricing: {
       voiceTiers: TIERS,
       addons,
-      stripeLinks: STRIPE_LINKS,
+      stripeLinks: links,
+      paymentsWired: wired,
     },
     costLog: loadCostLog(),
   };
@@ -15761,18 +16298,28 @@ ipcMain.on('set-user-tier', (e, tier) => {
   const config = loadUserConfig(); config.tier = tier; saveUserConfig(config);
 });
 ipcMain.on('set-auto-extend', (e, val) => {
-  const config = loadUserConfig(); config.auto_extend = val; saveUserConfig(config);
+  const config = loadUserConfig();
+  config.auto_extend = pricing.paymentsWired() ? !!val : false;
+  saveUserConfig(config);
 });
-ipcMain.on('add-day-pass', () => {
+ipcMain.handle('add-day-pass', () => {
+  if (!pricing.paymentsWired() && process.env.ASUKA_ALLOW_TEST_GRANTS !== '1') {
+    return { ok: false, error: 'payments_not_wired' };
+  }
   const config = loadUserConfig();
   config.day_pass_until = Date.now() + 24*60*60*1000;
   saveUserConfig(config);
   sendTelegramNotification('🎫 Day Pass activated! Unlimited for 24 hours').catch(() => {});
+  return { ok: true };
 });
-ipcMain.on('add-message-pack', (e, amount=500) => {
+ipcMain.handle('add-message-pack', (e, amount=500) => {
+  if (!pricing.paymentsWired() && process.env.ASUKA_ALLOW_TEST_GRANTS !== '1') {
+    return { ok: false, error: 'payments_not_wired' };
+  }
   const config = loadUserConfig();
   config.extra_voice = (config.extra_voice||0) + amount;
   saveUserConfig(config);
+  return { ok: true, extra_voice: config.extra_voice };
 });
 ipcMain.handle('check-limit', (e, type) => checkLimit(type));
 ipcMain.handle('open-url', async (e, url) => sec.safeOpenExternal(url));
@@ -15924,32 +16471,36 @@ ipcMain.handle('reset-paper-trades', async () => {
 });
 
 ipcMain.handle('get-paper-stats', async () => {
-  // If Binance testnet configured — try to read from there with timeout
+  const pd = loadPaperTrades();
+  const settings = loadSettings();
+  const closed = pd.trades.filter(t => t.status !== 'open');
+  const open = pd.trades.filter(t => t.status === 'open');
+  const winRate = closed.length ? Math.round((pd.stats.wins || 0) / Math.max(1, closed.length) * 100) : 0;
+
+  // Optional Binance testnet snapshot — NEVER replace paper balance (that confused Home as a "wallet")
+  let exchange = null;
+  let openTrades = open;
   if (isBinanceTestnet()) {
     try {
       const binancePromise = Promise.all([
         getBinancePositions(),
         binanceTestnetRequest('GET', '/fapi/v2/account', {})
       ]);
-      
-      // 4 second timeout — if Binance slow, fall back to local
-      const timeoutPromise = new Promise((_, reject) => 
+      const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => reject(new Error('Binance timeout')), 4000)
       );
-      
       const [positions, account] = await Promise.race([binancePromise, timeoutPromise]);
-
-      const balance = parseFloat(account?.totalWalletBalance || 0);
+      const exBal = parseFloat(account?.totalWalletBalance || 0);
       const unrealizedPnl = parseFloat(account?.totalUnrealizedProfit || 0);
-      const totalPnl = balance - 100000; // vs starting balance
+      exchange = {
+        connected: true,
+        venue: 'binance_testnet',
+        balance: parseFloat(exBal.toFixed(2)),
+        unrealizedPnl: parseFloat(unrealizedPnl.toFixed(2)),
+        label: 'Binance testnet',
+      };
 
-      // Get trade history from our local JSON for win/loss stats
-      const pd = loadPaperTrades();
-      const closed = pd.trades.filter(t => t.status !== 'open');
-      const winRate = closed.length ? Math.round(pd.stats.wins / closed.length * 100) : 0;
-
-      // Format open positions from Binance
-      const openTrades = await Promise.all(positions.map(async p => {
+      openTrades = await Promise.all((positions || []).map(async p => {
         const coin = p.symbol.replace('USDT', '');
         const direction = parseFloat(p.positionAmt) > 0 ? 'long' : 'short';
         const entryPrice = parseFloat(p.entryPrice);
@@ -15959,12 +16510,9 @@ ipcMain.handle('get-paper-stats', async () => {
         const size = Math.abs(parseFloat(p.positionAmt)) * entryPrice / leverage;
         const priceDiff = direction === 'long' ? currentPrice - entryPrice : entryPrice - currentPrice;
         const pnlPct = (priceDiff / entryPrice * leverage * 100);
-
-        // Find matching local trade for extra info
-        const localTrade = pd.trades.find(t => 
+        const localTrade = pd.trades.find(t =>
           t.status === 'open' && t.coin === coin && t.direction === direction
         );
-
         return {
           id: p.symbol + Date.now(),
           coin,
@@ -15986,52 +16534,25 @@ ipcMain.handle('get-paper-stats', async () => {
           source: 'binance'
         };
       }));
-
-      return {
-        balance: parseFloat(balance.toFixed(2)),
-        startBalance: 100000,
-        totalPnl: parseFloat(totalPnl.toFixed(2)),
-        unrealizedPnl: parseFloat(unrealizedPnl.toFixed(2)),
-        wins: pd.stats.wins,
-        losses: pd.stats.losses,
-        winRate,
-        totalTrades: closed.length,
-        openTrades: openTrades.length,
-        trades: [...openTrades, ...closed.slice(-20).reverse()],
-        leverage: loadSettings().paperLeverage || 1,
-        tradeSize: loadSettings().paperTradeSize || null,
-        source: 'binance'
-      };
-    } catch(e) {
+    } catch (e) {
       console.error('Binance stats error:', e.message);
     }
   }
 
-  // Fallback to local paper trading
-  const pd = loadPaperTrades();
-  const settings = loadSettings();
-  const closed = pd.trades.filter(t => t.status !== 'open');
-  const open = pd.trades.filter(t => t.status === 'open');
-  const winRate = closed.length ? Math.round(pd.stats.wins / closed.length * 100) : 0;
-
-  for (const trade of open) {
-    try {
-      const priceStr = await getCryptoPrice(trade.coin.toLowerCase());
-      const priceMatch = priceStr?.match(/[\$]?([\d,]+\.?\d*)/);
-      if (priceMatch) {
-        const currentPrice = parseFloat(priceMatch[1].replace(',', ''));
-        
-        // Sanity check — reject prices that differ too much from entry
+  // Mark-to-market local open paper trades
+  if (!exchange) {
+    for (const trade of openTrades) {
+      try {
+        const currentPrice = await getCoinPrice(trade.coin);
+        if (!currentPrice || !trade.entry) continue;
         const diffPct = Math.abs(currentPrice - trade.entry) / trade.entry * 100;
         const maxDiff = trade.entry < 0.001 ? 90 : 50;
         if (diffPct > maxDiff) {
-          console.log(`⚠️ P&L sanity skip ${trade.coin}: ${diffPct.toFixed(0)}% price diff`);
-          trade.currentPrice = trade.entry; // Show entry as current
+          trade.currentPrice = trade.entry;
           trade.unrealizedPnl = 0;
           trade.unrealizedPct = 0;
           continue;
         }
-        
         const leverage = trade.leverage || 1;
         const priceDiff = trade.direction === 'long'
           ? currentPrice - trade.entry
@@ -16041,23 +16562,27 @@ ipcMain.handle('get-paper-stats', async () => {
         trade.currentPrice = currentPrice;
         trade.unrealizedPnl = parseFloat(Math.max(unrealizedPnl, -trade.size).toFixed(2));
         trade.unrealizedPct = parseFloat((pnlPct * leverage * 100).toFixed(2));
-      }
-    } catch(e) {}
+      } catch (_) {}
+    }
   }
 
+  const paperBal = Number(pd.balance != null && pd.balance > 0 ? pd.balance : PAPER_BALANCE);
   return {
-    balance: pd.balance,
-    startBalance: 100000,
-    totalPnl: pd.stats.totalPnl,
-    wins: pd.stats.wins,
-    losses: pd.stats.losses,
-    winRate,
+    balance: paperBal,
+    paperBalance: paperBal,
+    startBalance: PAPER_BALANCE,
+    totalPnl: pd.stats.totalPnl || 0,
+    wins: pd.stats.wins || 0,
+    losses: pd.stats.losses || 0,
+    winRate: closed.length ? winRate : 0,
     totalTrades: closed.length,
-    openTrades: open.length,
-    trades: [...open, ...closed.slice(-20).reverse()],
+    openTrades: openTrades.length,
+    openCount: openTrades.length,
+    trades: [...openTrades, ...closed.slice(-20).reverse()],
     leverage: settings.paperLeverage || 1,
     tradeSize: settings.paperTradeSize || null,
-    source: 'local'
+    source: 'local',
+    exchange,
   };
 });
 
@@ -16556,7 +17081,7 @@ async function executeAdvisorAction(tradeId, action, { sl, tp, trailPct } = {}) 
   const t = (pd.trades||[]).find(x => x.id === tradeId && x.status === 'open');
   if (!t) return { ok:false, reason:'not_open' };
   if (action === 'close') {
-    const price = parseFloat(String(await getCryptoPrice(t.coin.toLowerCase()).catch(()=>t.entry)).replace(/[^0-9.]/g,'')) || t.entry;
+    const price = (await getCoinPrice(t.coin)) || t.entry;
     await closePaperTrade(tradeId, price, 'Advisor closed');
     return { ok:true, action:'close' };
   }
@@ -16575,8 +17100,7 @@ async function ingestAdvisorCall(advisorId, parsed, imageUrl) {
   // "entry now"/market/current → fetch live price and use it as the entry
   if ((parsed.entry == null || parsed.marketEntry) && parsed.coin) {
     try {
-      const px = await getCryptoPrice(String(parsed.coin).toLowerCase());
-      const n = parseFloat(String(px).replace(/[^0-9.]/g, ''));
+      const n = await getCoinPrice(parsed.coin);
       if (!isNaN(n) && n > 0) parsed.entry = n;
     } catch(e) {}
   }
@@ -16620,8 +17144,9 @@ async function ingestAdvisorCall(advisorId, parsed, imageUrl) {
   if (adv.followMode === 'trial' && parsed.coin && parsed.direction) {
     try {
       let entry = parsed.entry;
-      if (!entry) { const px = await getCryptoPrice(parsed.coin.toLowerCase()).catch(()=>null);
-        entry = parseFloat(String(px||'').replace(/[^0-9.]/g,'')) || null; }
+      if (!entry) {
+        entry = (await getCoinPrice(parsed.coin).catch(() => null)) || null;
+      }
       if (entry) {
         const sh = loadTrialTrades();
         sh.trades.push({ id:'tr_'+Date.now(), advisorId, coin:parsed.coin, direction:parsed.direction,
@@ -16967,8 +17492,7 @@ ipcMain.handle('get-advisors', () => loadAdvisors().advisors);
 async function computeTradePnl(t) {
   let cur = t.entry;
   try {
-    const px = await getCryptoPrice(String(t.coin).toLowerCase());
-    const n = parseFloat(String(px).replace(/[^0-9.]/g,''));
+    const n = await getCoinPrice(t.coin);
     if (!isNaN(n) && n>0) cur = n;
   } catch(e) {}
   const lev = t.leverage || 1;
@@ -17005,7 +17529,7 @@ ipcMain.handle('user-edit-trade', async (e, { tradeId, action, value , trailPct 
   const t = (pd.trades||[]).find(x => x.id === tradeId && x.status === 'open');
   if (!t) return { success:false, error:'not_open' };
   if (action === 'close') {
-    const px = parseFloat(String(await getCryptoPrice(t.coin.toLowerCase()).catch(()=>t.entry)).replace(/[^0-9.]/g,'')) || t.entry;
+    const px = (await getCoinPrice(t.coin)) || t.entry;
     await closePaperTrade(tradeId, px, 'Closed by you');
     return { success:true };
   }
@@ -17022,7 +17546,7 @@ ipcMain.handle('user-edit-trade', async (e, { tradeId, action, value , trailPct 
   if (action === 'partial') {
     // close a % of the position now, lock that profit, keep the rest open
     const pct = Math.min(100, Math.max(1, parseFloat(value)||50));
-    const px = parseFloat(String(await getCryptoPrice(t.coin.toLowerCase()).catch(()=>t.entry)).replace(/[^0-9.]/g,'')) || t.entry;
+    const px = (await getCoinPrice(t.coin)) || t.entry;
     if (pct >= 100) { await closePaperTrade(tradeId, px, 'Closed by you'); return { success:true, closed:true }; }
     const closedSize = (t.size||0) * pct/100;
     const lev = t.leverage || 1;
@@ -18512,19 +19036,10 @@ app.whenReady().then(async () => {
       paperBalance: PAPER_BALANCE,
     });
   } catch (e) { console.warn('trading-store desktop init:', e.message); }
-
   const token = await asukaAuth.getIdToken().catch(() => null);
-  if (token && asukaAuth.isLoggedIn()) {
-    bootMainApp();               // already signed in — skip login
-    // pull her cloud brain in the background (same as after a fresh login)
-    try {
-      asukaSync.pullOnLogin().catch(() => {});
-      claritySync.pullOnLogin().catch(() => {});
-      startSyncPolling();
-    } catch (e) {}
-  } else {
-    createLoginWindow();         // first time — show login
-  }
+  // Skip login — boot UI directly
+  bootMainApp();
+  console.log('🚀 Skipped login — booting main UI directly');
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
