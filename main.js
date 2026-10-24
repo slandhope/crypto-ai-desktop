@@ -18840,9 +18840,16 @@ ipcMain.handle('telegram-status', async () => {
 // ─── APP INIT ──────────────────────────────────────────────────────────────
 let loginWindow = null;
 function createLoginWindow() {
+  if (loginWindow && !loginWindow.isDestroyed()) {
+    loginWindow.show();
+    loginWindow.focus();
+    try { loginWindow.moveTop(); } catch (_) {}
+    return loginWindow;
+  }
   loginWindow = new BrowserWindow({
     width: 480, height: 640, resizable: false, frame: false, transparent: false,
     backgroundColor: '#0a0710', center: true, title: 'Asuka',
+    show: true, alwaysOnTop: true, skipTaskbar: false, focusable: true,
     webPreferences: sec.loginWebPreferences(),
   });
   sec.trustWebContents(loginWindow.webContents);
@@ -18850,7 +18857,20 @@ function createLoginWindow() {
   loginWindow.loadFile('login.html');
   loginWindow.on('close', () => { try { sec.untrustWebContents(loginWindow?.webContents); } catch (_) {} });
   loginWindow.on('closed', () => { sec.untrustWebContentsId(loginWcId); loginWindow = null; });
-  loginWindow.once('ready-to-show', () => { try { if (loginWindow && !loginWindow.isDestroyed()) loginWindow.show(); } catch (_) {} });
+  const bringForward = () => {
+    try {
+      if (!loginWindow || loginWindow.isDestroyed()) return;
+      loginWindow.show();
+      loginWindow.focus();
+      loginWindow.moveTop();
+      try { app.focus({ steal: true }); } catch (_) {}
+    } catch (_) {}
+  };
+  loginWindow.once('ready-to-show', bringForward);
+  loginWindow.webContents.once('did-finish-load', bringForward);
+  setTimeout(bringForward, 400);
+  console.log('🔑 Login window opened — Continue with Google');
+  return loginWindow;
 }
 
 let _syncPollStarted = false;
@@ -19084,7 +19104,8 @@ app.whenReady().then(async () => {
       startSyncPolling();
     } catch (e) {}
   } else {
-    createLoginWindow();         // first time — show Cognito / Google login
+    console.log('🔑 Not signed in — showing Google login');
+    createLoginWindow();
   }
 });
 
