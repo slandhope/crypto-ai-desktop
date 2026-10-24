@@ -3837,15 +3837,18 @@ api.post('/ai/voice', authRequired, async (req, res) => {
     const payload = {
       text: text.trim().slice(0, 800),
       model_id: 'eleven_flash_v2_5',
-      output_format: 'mp3_22050_32',
+      voice_settings: {
+        stability: isMommy ? 0.75 : 0.45,
+        similarity_boost: isMommy ? 0.85 : 0.82,
+        style: 0,
+        use_speaker_boost: true,
+      },
     };
-    // only add voice_settings when we actually want non-default delivery
-    if (isMommy) payload.voice_settings = { stability: 0.75, similarity_boost: 0.85 };
     const body = JSON.stringify(payload);
 
     const audio = await new Promise((resolve, reject) => {
       const r = https.request({
-        hostname: 'api.elevenlabs.io', path: `/v1/text-to-speech/${voiceId}`, method: 'POST',
+        hostname: 'api.elevenlabs.io', path: `/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`, method: 'POST',
         headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
         timeout: 10000,
       }, (r2) => {

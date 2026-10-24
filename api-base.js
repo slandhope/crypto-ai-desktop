@@ -1,5 +1,6 @@
 // Single source of truth for the product API base URL (desktop clients).
 // Production builds refuse plain HTTP to remote hosts unless ASUKA_ALLOW_INSECURE_API=1.
+let _httpWarned = false;
 function getApiBase() {
   const raw = (process.env.ASUKA_API_BASE || '').trim().replace(/\/$/, '')
     || 'http://13.51.141.42:3000';
@@ -13,7 +14,8 @@ function getApiBase() {
       + '(and ASUKA_REQUIRE_HTTPS=1). For local/dev only: ASUKA_ALLOW_INSECURE_API=1'
     );
   }
-  if (raw.startsWith('http://') && !/localhost|127\.0\.0\.1/.test(raw)) {
+  if (!_httpWarned && raw.startsWith('http://') && !/localhost|127\.0\.0\.1/.test(raw)) {
+    _httpWarned = true;
     console.warn('⚠️  ASUKA_API_BASE is plain HTTP — tokens & memory travel in cleartext. Set https:// + ASUKA_REQUIRE_HTTPS=1');
   }
   return raw;

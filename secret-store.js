@@ -127,6 +127,10 @@ function loadTelegramSession() {
   return loadSecret('telegram');
 }
 
+function clearTelegramSession() {
+  deleteSecret('telegram');
+}
+
 /** Strip known secret fields before writing settings.json */
 const SETTINGS_SECRET_KEYS = [
   'binanceKey', 'binanceSecret', 'binanceApiKey', 'binanceApiSecret',
@@ -157,6 +161,7 @@ module.exports = {
   loadXCreds,
   saveTelegramSession,
   loadTelegramSession,
+  clearTelegramSession,
   scrubSettingsSecrets,
   SETTINGS_SECRET_KEYS,
 };

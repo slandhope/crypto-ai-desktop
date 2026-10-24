@@ -655,6 +655,16 @@
     let elevenLabsWs = null
     let ttsQueue     = []
     let ttsConnecting= false
+    let _audioCtx    = null
+    let _voiceQueue  = []
+    let _voicePlaying = false
+    let _streamSpeakUntil = 0
+
+    function getAudioCtx() {
+      if (!_audioCtx || _audioCtx.state === 'closed') _audioCtx = new AudioContext()
+      if (_audioCtx.state === 'suspended') _audioCtx.resume().catch(() => {})
+      return _audioCtx
+    }
 
     async function getElevenLabsKey() {
       const settings = await ipcRenderer.invoke('get-settings')
@@ -663,7 +673,8 @@
 
     async function speakText(text) {
       if (!text || isHerMuted) return
-      // Use IPC to get audio from main process (ElevenLabs)
+      // Streamed replies already play via voice-chunk — don't synthesize again
+      if (_voicePlaying || _voiceQueue.length || Date.now() < _streamSpeakUntil) return
       const audio = await ipcRenderer.invoke('get-voice', text)
       if (audio) await playAudio(audio)
     }
@@ -678,10 +689,9 @@
       if (!b64 || isHerMuted) return
       stopCurrentAudio()
       try {
-        const bytes = new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)))
-        const blob  = new Blob([bytes], { type:'audio/mpeg' })
-        const ctx   = new AudioContext()
-        const buf   = await ctx.decodeAudioData(await blob.arrayBuffer())
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+        const ctx   = getAudioCtx()
+        const buf   = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
         currentSource = ctx.createBufferSource()
         const an    = ctx.createAnalyser(); an.fftSize = 256
         currentSource.buffer = buf
@@ -2414,8 +2424,7 @@ VOICE RESPONSE RULES — CRITICAL:
       const result = await ipcRenderer.invoke('process-voice-input-text', text, cameraFrame)
       if (result?.success) {
         addToHistory('asuka', result.reply)
-        const sentences = splitIntoSentences(result.reply)
-        for (const s of sentences) { if (s.trim()) await speakText(s.trim()) }
+        // Audio is already streamed from main via voice-chunk — speaking here doubled every line
       } else {
         console.error('HTTP error:', result?.error)
         setStatus('Error — try again')
@@ -2620,13 +2629,12 @@ VOICE RESPONSE RULES — CRITICAL:
     ipcRenderer.on('set-peek', (e, on) => setPeek(on))
 
     // ── Voice chunk QUEUE — plays streamed sentences in order (no interrupting) ──
-    let _voiceQueue = [], _voicePlaying = false
     async function _drainVoiceQueue() {
       if (_voicePlaying) return
       _voicePlaying = true
       while (_voiceQueue.length) {
         const chunk = _voiceQueue.shift()
-        if (chunk.text) { setStatus('"' + chunk.text.slice(0,55) + '"'); addToHistory('asuka', chunk.text) }
+        if (chunk.text) setStatus('"' + chunk.text.slice(0,55) + '"')
         try { await playAudioQueued(chunk.audio) } catch(e) {}
       }
       _voicePlaying = false
@@ -2636,10 +2644,9 @@ VOICE RESPONSE RULES — CRITICAL:
     async function playAudioQueued(b64) {
       if (!b64 || isHerMuted) return
       try {
-        const bytes = new Uint8Array(atob(b64).split('').map(c => c.charCodeAt(0)))
-        const blob  = new Blob([bytes], { type:'audio/mpeg' })
-        const ctx   = new AudioContext()
-        const buf   = await ctx.decodeAudioData(await blob.arrayBuffer())
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+        const ctx   = getAudioCtx()
+        const buf   = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
         const src   = ctx.createBufferSource()
         const an    = ctx.createAnalyser(); an.fftSize = 256
         src.buffer = buf; src.connect(an); an.connect(ctx.destination)
@@ -2648,12 +2655,14 @@ VOICE RESPONSE RULES — CRITICAL:
         const arr = new Uint8Array(an.frequencyBinCount)
         const tick = () => { if (!botIsSpeaking) return; an.getByteFrequencyData(arr); const v = arr.reduce((a,b)=>a+b)/arr.length; if (model) try { model.internalModel.coreModel.setParameterValueById('ParamMouthOpenY', Math.min(v/80,1)) } catch(e){}; requestAnimationFrame(tick) }
         tick()
-        await new Promise(r => { src.onended = () => { if (model) try { model.internalModel.coreModel.setParameterValueById('ParamMouthOpenY', 0) } catch(e){}; r() } })
-      } catch(e) {}
+        await new Promise(r => { src.onended = () => { botIsSpeaking = false; if (model) try { model.internalModel.coreModel.setParameterValueById('ParamMouthOpenY', 0) } catch(e){}; r() } })
+      } catch(e) { botIsSpeaking = false }
     }
+    ipcRenderer.on('voice-text-ready', () => { _streamSpeakUntil = Date.now() + 8000 })
     ipcRenderer.on('voice-chunk', (e, chunk) => {
       if (isHerMuted) return
-      if (chunk.isFirst) { _voiceQueue = [] } // new utterance — clear stale
+      _streamSpeakUntil = Date.now() + 8000
+      if (chunk.isFirst) { _voiceQueue = []; stopCurrentAudio() }
       _voiceQueue.push(chunk)
       _drainVoiceQueue()
     })

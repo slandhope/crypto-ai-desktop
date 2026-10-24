@@ -55,6 +55,21 @@ function emailVerified(claim) {
   return claim === true || claim === 'true';
 }
 
+// Cognito often omits email_verified on Google/Apple Hosted UI unless you map the
+// IdP attribute. Those providers only federate verified emails.
+function federatedVerifiedEmail(payload) {
+  if (!payload) return false;
+  let ids = payload.identities;
+  if (typeof ids === 'string') {
+    try { ids = JSON.parse(ids); } catch (_) { ids = []; }
+  }
+  if (!Array.isArray(ids)) ids = ids ? [ids] : [];
+  if (ids.some((id) => /^(Google|SignInWithApple|Apple)$/i.test(String((id && (id.providerName || id.providerType)) || '')))) {
+    return true;
+  }
+  return /^(Google|SignInWithApple|Apple)_/i.test(String(payload['cognito:username'] || ''));
+}
+
 // try verifying a token as Cognito first, then Google
 async function verifyAnyToken(token) {
   // 1. Cognito (desktop / web)
@@ -64,7 +79,7 @@ async function verifyAnyToken(token) {
       return {
         email: p.email || null,
         name: p.name || p['cognito:username'] || null,
-        emailVerified: emailVerified(p.email_verified),
+        emailVerified: emailVerified(p.email_verified) || federatedVerifiedEmail(p),
         via: 'cognito',
       };
     } catch (e) { if (process.env.AUTH_DEBUG) console.warn('🔑 cognito verify failed:', e.message); }

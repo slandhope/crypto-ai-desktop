@@ -873,6 +873,10 @@ async function getAIReply(text) {
     return reply;
   } catch(e) {
     console.error('Claude error:', e.message, e.status || '');
+    if (e.message === 'not signed in') {
+      try { if (!loginWindow || loginWindow.isDestroyed()) createLoginWindow(); } catch (_) {}
+      return 'Sign in with Google first — the AWS keys stay on the server, but your Mac still needs a login so I know who you are.';
+    }
     if (e.status === 400 || /credit|billing/i.test(e.message || '')) {
       global._creditDeadUntil = Date.now() + 10 * 60 * 1000;
       return 'My credits ran out, top them up and I am back!';
@@ -16672,9 +16676,29 @@ function loadTelegramData() {
 function saveTelegramData(d) {
   try {
     if (d?.sessionString) secretStore.saveTelegramSession({ sessionString: d.sessionString });
+    else secretStore.clearTelegramSession();
   } catch (_) {}
   const copy = { ...d, sessionString: d?.sessionString ? '[sealed]' : null };
   saveJSON(TELEGRAM_DATA_FILE, copy);
+}
+
+function isTelegramAuthDead(err) {
+  const msg = String(err?.errorMessage || err?.message || err || '');
+  return /AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED|SESSION_EXPIRED/i.test(msg);
+}
+
+function invalidateTelegramSession(reason) {
+  console.warn('Telegram session invalid — reconnect from Settings:', reason || '');
+  if (tgMonitorInterval) {
+    clearInterval(tgMonitorInterval);
+    tgMonitorInterval = null;
+  }
+  try { tgClient?.disconnect?.(); } catch (_) {}
+  tgClient = null;
+  const td = loadTelegramData();
+  td.connected = false;
+  td.sessionString = null;
+  saveTelegramData(td);
 }
 
 let tgClient = null;
@@ -18717,7 +18741,13 @@ async function readPastMessages() {
         if (found) signalCount++;
       }
       console.log(`📖 Read ${messages.length} past messages from ${group.name} — found ${signalCount} signals`);
-    } catch(e) { console.error(`Past message read error for ${group.name}:`, e.message); }
+    } catch(e) {
+      console.error(`Past message read error for ${group.name}:`, e.message);
+      if (isTelegramAuthDead(e)) {
+        invalidateTelegramSession(e.message);
+        break;
+      }
+    }
   }
 }
 
@@ -18742,6 +18772,10 @@ async function startTelegramMonitor() {
         }
       } catch (e) {
         console.error(`TG monitor error for ${group.name}:`, e.message);
+        if (isTelegramAuthDead(e)) {
+          invalidateTelegramSession(e.message);
+          break;
+        }
       }
     }
   }, 60000); // Check every minute
@@ -18922,10 +18956,14 @@ function bootMainApp() {
           const session = new StringSession(td.sessionString);
           tgClient = new TelegramClient(session, parseInt(process.env.TELEGRAM_API_ID), process.env.TELEGRAM_API_HASH, { connectionRetries: 3 });
           await tgClient.connect();
+          await tgClient.getMe();
           console.log('✅ Telegram reconnected');
           startTelegramMonitor();
           setTimeout(readPastMessages, 3000); // Read past messages after connect
-        } catch(e) { console.error('Telegram reconnect failed:', e.message); }
+        } catch(e) {
+          console.error('Telegram reconnect failed:', e.message);
+          if (isTelegramAuthDead(e)) invalidateTelegramSession(e.message);
+        }
       }, 3000);
     }
 
@@ -19037,9 +19075,17 @@ app.whenReady().then(async () => {
     });
   } catch (e) { console.warn('trading-store desktop init:', e.message); }
   const token = await asukaAuth.getIdToken().catch(() => null);
-  // Skip login — boot UI directly
-  bootMainApp();
-  console.log('🚀 Skipped login — booting main UI directly');
+  if (token && asukaAuth.isLoggedIn()) {
+    console.log('🔑 Cognito session — booting');
+    bootMainApp();               // already signed in — skip login
+    try {
+      asukaSync.pullOnLogin().catch(() => {});
+      claritySync.pullOnLogin().catch(() => {});
+      startSyncPolling();
+    } catch (e) {}
+  } else {
+    createLoginWindow();         // first time — show Cognito / Google login
+  }
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
