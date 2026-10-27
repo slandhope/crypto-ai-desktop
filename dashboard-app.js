@@ -3693,6 +3693,7 @@ async function restoreVoiceSettings() {
         b.classList.toggle('active', parseFloat(b.dataset.speed) === s.voiceSpeed)
       )
     }
+    await refreshLikeness()
   } catch (e) {}
 }
 document.getElementById('auto-speak-toggle')?.addEventListener('click', function() {
@@ -3709,6 +3710,91 @@ document.querySelectorAll('.speed-btn').forEach(btn => {
     if (memory) memory.voiceSpeed = speed
     ipcRenderer.invoke('patch-character-profile', { voiceSpeed: speed }).catch(() => {})
   })
+})
+
+function _likenessStatus(html) {
+  const el = document.getElementById('likeness-status')
+  if (el) el.innerHTML = html || ''
+}
+function renderLikeness(L) {
+  if (!L) return
+  const tog = document.getElementById('likeness-toggle')
+  if (tog) tog.classList.toggle('on', !!L.enabled)
+  const name = document.getElementById('likeness-name')
+  if (name && document.activeElement !== name) name.value = L.name || ''
+  const bits = []
+  if (L.voiceId) bits.push('Voice clone ready')
+  else bits.push('No custom voice yet')
+  if (L.style && L.style.messageCount) {
+    bits.push(`Learned ${L.style.messageCount} messages from ${L.style.speaker || L.name || 'them'}`)
+    if (L.style.life) bits.push('life memory on')
+    if (L.style.facts && L.style.facts.length) bits.push(`${L.style.facts.length} facts`)
+    if (L.style.timeline && L.style.timeline.length) bits.push(`${L.style.timeline.length} timeline beats`)
+    if (L.style.timing && L.style.timing.p50 != null) bits.push(`typical reply ~${L.style.timing.p50}s`)
+    if (L.style.fight && L.style.fight.length) bits.push(`${L.style.fight.length} fight lines`)
+    if (L.style.love && L.style.love.length) bits.push(`${L.style.love.length} love lines`)
+    if (L.style.summary) bits.push(L.style.summary)
+  } else bits.push('No chats imported yet')
+  _likenessStatus(bits.join(' · '))
+}
+async function refreshLikeness() {
+  const r = await ipcRenderer.invoke('likeness-get').catch(() => null)
+  if (r?.ok) renderLikeness(r.likeness)
+}
+document.getElementById('likeness-toggle')?.addEventListener('click', async function() {
+  this.classList.toggle('on')
+  const enabled = this.classList.contains('on')
+  const r = await ipcRenderer.invoke('likeness-set', { enabled }).catch(() => null)
+  if (r?.ok) renderLikeness(r.likeness)
+})
+document.getElementById('likeness-name')?.addEventListener('change', async function() {
+  const r = await ipcRenderer.invoke('likeness-set', { name: this.value }).catch(() => null)
+  if (r?.ok) renderLikeness(r.likeness)
+})
+document.getElementById('likeness-voice-btn')?.addEventListener('click', async function() {
+  this.disabled = true
+  _likenessStatus('Cloning voice — keep this window open…')
+  try {
+    const r = await ipcRenderer.invoke('likeness-clone-voice')
+    if (r?.cancelled) _likenessStatus('Voice upload cancelled')
+    else if (!r?.ok) _likenessStatus(r?.error || 'Clone failed — need a clear clip, 10 seconds or more')
+    else renderLikeness(r.likeness)
+  } catch (e) { _likenessStatus(e.message || 'Clone failed') }
+  this.disabled = false
+})
+document.getElementById('likeness-chat-btn')?.addEventListener('click', async function() {
+  this.disabled = true
+  _likenessStatus('Reading chats…')
+  try {
+    const r = await ipcRenderer.invoke('likeness-import-chats')
+    const box = document.getElementById('likeness-speakers')
+    const list = document.getElementById('likeness-speaker-list')
+    if (r?.cancelled) { _likenessStatus(''); this.disabled = false; return }
+    if (!r?.ok) { _likenessStatus(r?.error || 'Could not read those files'); this.disabled = false; return }
+    if (box) box.style.display = 'block'
+    if (list) {
+      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+      list.innerHTML = (r.speakers || []).slice(0, 8).map(s =>
+        `<button type="button" class="tg-add-btn likeness-speaker" data-speaker="${esc(s.name)}" style="padding:6px 10px;font-size:11px;">${esc(s.name)} · ${s.count}</button>`
+      ).join('')
+      list.querySelectorAll('.likeness-speaker').forEach(b => b.addEventListener('click', async () => {
+        const who = b.dataset.speaker
+        _likenessStatus('Learning her — fights, love texts, timing. Stay on this page…')
+        const picked = await ipcRenderer.invoke('likeness-choose-speaker', who)
+        if (!picked?.ok) { _likenessStatus(picked?.error || 'Could not learn that speaker'); return }
+        if (box) box.style.display = 'none'
+        renderLikeness(picked.likeness)
+      }))
+    }
+    _likenessStatus(`Found ${r.total} messages. Pick whose style to learn.`)
+  } catch (e) { _likenessStatus(e.message || 'Import failed') }
+  this.disabled = false
+})
+document.getElementById('likeness-clear')?.addEventListener('click', async () => {
+  const r = await ipcRenderer.invoke('likeness-clear').catch(() => null)
+  const box = document.getElementById('likeness-speakers')
+  if (box) box.style.display = 'none'
+  if (r?.ok) renderLikeness(r.likeness)
 })
 
 // ── Notes ─────────────────────────────────────────────────────────────────

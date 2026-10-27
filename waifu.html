@@ -51,6 +51,60 @@
     #her-mute-btn.muted { background:rgba(248,113,113,0.25); border-color:rgba(248,113,113,0.45); }
     #mic-mute-btn.muted { background:rgba(248,113,113,0.25); border-color:rgba(248,113,113,0.45); }
     #webcam-btn.active  { background:rgba(52,211,153,0.28);  border-color:rgba(52,211,153,0.5); }
+    #replica-btn.active { background:rgba(240,168,208,0.38); border-color:rgba(240,168,208,0.55); }
+
+    #replica-panel {
+      position:fixed; left:64px; bottom:228px; width:280px; z-index:9998;
+      display:none; flex-direction:column; gap:10px;
+      background:rgba(255,255,255,0.48); border:0.5px solid rgba(255,255,255,0.55);
+      border-radius:24px; padding:16px;
+      box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.65),0 16px 48px rgba(0,0,0,0.10);
+      backdrop-filter:blur(40px) saturate(1.85); -webkit-backdrop-filter:blur(40px) saturate(1.85);
+      font-family:var(--body); color:#141a2a;
+    }
+    #replica-panel.open { display:flex; }
+    .rp-toggle {
+      width:44px; height:24px; border-radius:12px; cursor:pointer; position:relative; flex-shrink:0;
+      background:rgba(28,36,56,0.12); border:0.5px solid rgba(28,36,56,0.12); transition:background .2s;
+    }
+    .rp-toggle.on { background:#0071e3; border-color:#0071e3; }
+    .rp-toggle::after {
+      content:''; position:absolute; width:18px; height:18px; background:#fff; border-radius:50%;
+      top:2px; left:2px; transition:transform .2s; box-shadow:0 1px 4px rgba(0,0,0,0.18);
+    }
+    .rp-toggle.on::after { transform:translateX(20px); }
+    .rp-input {
+      width:100%; height:38px; border-radius:999px; padding:0 14px; outline:none;
+      background:rgba(255,255,255,0.62); border:0.5px solid rgba(255,255,255,0.55);
+      color:#1c2438; font-size:13px; font-family:var(--body);
+    }
+    .rp-input::placeholder { color:#8b93a7; }
+    .rp-row { display:flex; gap:7px; flex-wrap:wrap; }
+    .rp-act {
+      flex:1; min-width:118px; padding:10px 12px; border-radius:999px; cursor:pointer; font-size:12px; font-weight:650;
+      border:0.5px solid rgba(28,36,56,0.10); background:rgba(255,255,255,0.82); color:#141a2a;
+    }
+    .rp-act:disabled { opacity:0.5; cursor:wait; }
+    .rp-act.ghost { background:transparent; }
+    .rp-chip {
+      padding:6px 10px; border-radius:999px; cursor:pointer; font-size:11px; font-weight:650;
+      border:0.5px solid rgba(28,36,56,0.10); background:rgba(255,255,255,0.82); color:#141a2a;
+    }
+    .rp-status { font-size:11px; color:#6b7289; line-height:1.45; min-height:16px; }
+    .rp-clear { align-self:flex-start; padding:0; border:none; background:none; color:#6b7289; font-size:11px; cursor:pointer; }
+    #rp-fact-list { max-height:88px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
+    .rp-fact {
+      display:flex; align-items:flex-start; gap:6px; font-size:11px; line-height:1.35; color:#141a2a;
+      padding:6px 8px; border-radius:10px; background:rgba(255,255,255,0.45);
+    }
+    .rp-fact button { border:none; background:none; color:#6b7289; cursor:pointer; font-size:12px; padding:0; line-height:1; }
+    .rp-layers { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+    .rp-layer {
+      padding:8px 10px; border-radius:14px; font-size:11px; font-weight:650;
+      border:0.5px solid rgba(28,36,56,0.10); background:rgba(255,255,255,0.55); color:#6b7289;
+    }
+    .rp-layer.on { color:#141a2a; background:rgba(240,168,208,0.28); border-color:rgba(240,168,208,0.45); }
+    .rp-layer span { display:block; font-size:10px; font-weight:500; color:#6b7289; margin-top:2px; }
 
     #chat-panel {
       position:fixed; bottom:530px; left:54px; width:280px;
@@ -148,6 +202,7 @@
     }
     html[data-theme="dark"] .btn { color:#f5f5f7; }
     html[data-theme="dark"] .btn:hover { background:rgba(55,55,60,0.62); }
+    html[data-theme="dark"] #replica-btn.active { background:rgba(240,168,208,0.28); }
     html[data-theme="dark"] #chat-panel,
     html[data-theme="dark"] #history-panel {
       background:rgba(40,40,44,0.52); border-color:rgba(255,255,255,0.14);
@@ -168,6 +223,16 @@
     .sd-tab.active { color:#1d1d1f; border-bottom-color:#0071e3; }
     html[data-theme="dark"] .sd-tab { color:#a1a1a6; }
     html[data-theme="dark"] .sd-tab.active { color:#f5f5f7; border-bottom-color:#0a84ff; }
+    html[data-theme="dark"] #replica-panel {
+      background:rgba(40,40,44,0.62); color:#f5f5f7; border-color:rgba(255,255,255,0.14);
+    }
+    html[data-theme="dark"] .rp-input { background:rgba(55,55,60,0.7); color:#f5f5f7; border-color:rgba(255,255,255,0.14); }
+    html[data-theme="dark"] .rp-act, html[data-theme="dark"] .rp-chip { background:rgba(55,55,60,0.72); color:#f5f5f7; border-color:rgba(255,255,255,0.14); }
+    html[data-theme="dark"] .rp-status, html[data-theme="dark"] .rp-clear { color:#a1a1a6; }
+    html[data-theme="dark"] .rp-layer { background:rgba(55,55,60,0.55); color:#a1a1a6; border-color:rgba(255,255,255,0.12); }
+    html[data-theme="dark"] .rp-layer.on { color:#f5f5f7; background:rgba(240,168,208,0.22); }
+    html[data-theme="dark"] .rp-fact { background:rgba(55,55,60,0.55); color:#f5f5f7; }
+    html[data-theme="dark"] .rp-toggle { background:rgba(255,255,255,0.12); border-color:rgba(255,255,255,0.12); }
     html[data-theme="dark"] #confirm-bar { background:rgba(40,40,44,0.62); color:#f5f5f7; border-color:rgba(255,255,255,0.14); }
     html[data-theme="dark"] #confirm-text { color:#f5f5f7; }
     html[data-theme="dark"] .history-msg.user,
@@ -189,6 +254,7 @@
     <div id="dashboard-btn" class="btn" title="Dashboard"></div>
     <div id="study-btn" class="btn" title="Study with Asuka"></div>
     <div id="care-btn" class="btn" title="Care & Shop"></div>
+    <div id="replica-btn" class="btn" title="Replica — her voice and texts"></div>
   </div>
 
 
@@ -222,6 +288,40 @@
     </div>
     <button id="shop-open-btn" style="width:100%;padding:11px;border-radius:999px;border:none;background:linear-gradient(135deg,#8b7cff,#c08bf0,#f3a8d0);color:#fff;cursor:pointer;font-weight:800;font-size:13px;">🛍️ Dress-Up Shop</button>
     <div id="care-close" style="text-align:center;margin-top:8px;font-size:11px;color:#6b7289;cursor:pointer;">close</div>
+  </div>
+
+  <div id="replica-panel">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <div>
+        <div style="font-size:15px;font-weight:600;font-family:var(--display);letter-spacing:-0.02em;">Clone</div>
+        <div style="font-size:11px;color:#6b7289;margin-top:2px;line-height:1.35;">Private replica of her — voice, mind, memory.</div>
+      </div>
+      <div class="rp-toggle" id="rp-toggle" role="switch" aria-label="Enable replica"></div>
+    </div>
+    <input class="rp-input" id="rp-name" placeholder="Her name" maxlength="48">
+    <div class="rp-layers" id="rp-layers">
+      <div class="rp-layer" id="rp-layer-voice">Voice<span>upload clips</span></div>
+      <div class="rp-layer" id="rp-layer-mind">Mind<span>import her chats</span></div>
+      <div class="rp-layer" id="rp-layer-memory">Memory<span>how you met, trips</span></div>
+      <div class="rp-layer" id="rp-layer-face">Face<span>Live2D stays Asuka</span></div>
+    </div>
+    <div class="rp-row">
+      <button type="button" class="rp-act" id="rp-voice">Upload voice</button>
+      <button type="button" class="rp-act ghost" id="rp-chats">Import chats</button>
+    </div>
+    <div id="rp-speakers" style="display:none;">
+      <div style="font-size:11px;color:#6b7289;margin-bottom:6px;">Whose messages should she learn?</div>
+      <div id="rp-speaker-list" class="rp-row"></div>
+    </div>
+    <div class="rp-status" id="rp-status"></div>
+    <div id="rp-memory-edit" style="display:none;">
+      <div style="font-size:11px;color:#6b7289;margin-bottom:4px;">Memories she should not forget — tap × to drop a wrong one</div>
+      <div id="rp-fact-list"></div>
+      <div class="rp-row" style="margin-top:6px;">
+        <input class="rp-input" id="rp-fact-in" placeholder="Add a memory (how you met, a trip…)" maxlength="180">
+      </div>
+    </div>
+    <button type="button" class="rp-clear" id="rp-clear">Clear replica</button>
   </div>
 
   <div id="quiz-box" style="display:none;position:fixed;right:12px;bottom:12px;width:min(42vw,420px);z-index:10000;background:rgba(255,255,255,0.48);border:0.5px solid rgba(139,124,255,0.35);border-radius:22px;padding:14px;box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.65),0 16px 48px rgba(0,0,0,0.10);backdrop-filter:blur(40px) saturate(1.85);font-family:var(--body);">
@@ -343,6 +443,7 @@
     dockIcon(dashBtn, 'chart')
     dockIcon(document.getElementById('study-btn'), 'book')
     dockIcon(document.getElementById('care-btn'), 'ribbon')
+    dockIcon(document.getElementById('replica-btn'), 'heart')
     dockIcon(document.getElementById('wp-btn'), 'image')
 
     function setStatus(msg) { statusEl.textContent = msg }
@@ -568,9 +669,9 @@
 
     // ── Drag window ────────────────────────────────────────────────────────
     let isDragging = false, dragX, dragY
-    const noDragIds = ['history-btn','chat-btn','her-mute-btn','mic-mute-btn','user-input','send-btn','webcam-btn','dashboard-btn','study-btn','care-btn','confirm-yes','confirm-no','history-clear','ab-in','ab-send','ab-file','ab-chip','ab-chip-x','ab-chip-name','wp-btn','wp-pop','wp-pop-none','sd-toggle']
+    const noDragIds = ['history-btn','chat-btn','her-mute-btn','mic-mute-btn','user-input','send-btn','webcam-btn','dashboard-btn','study-btn','care-btn','replica-btn','confirm-yes','confirm-no','history-clear','ab-in','ab-send','ab-file','ab-chip','ab-chip-x','ab-chip-name','wp-btn','wp-pop','wp-pop-none','sd-toggle']
     document.addEventListener('mousedown', e => {
-      if (noDragIds.includes(e.target.id) || e.target.closest('#chrome-dock') || e.target.closest('#ask-bar') || e.target.closest('#wp-pop') || e.target.closest('#wp-btn') || e.target.closest('#chat-panel') || e.target.closest('#confirm-bar') || e.target.closest('#history-panel') || e.target.closest('#side-drawer') || e.target.closest('#care-panel')) return
+      if (noDragIds.includes(e.target.id) || e.target.closest('#chrome-dock') || e.target.closest('#ask-bar') || e.target.closest('#wp-pop') || e.target.closest('#wp-btn') || e.target.closest('#chat-panel') || e.target.closest('#confirm-bar') || e.target.closest('#history-panel') || e.target.closest('#side-drawer') || e.target.closest('#care-panel') || e.target.closest('#replica-panel')) return
       isDragging = true; dragX = e.screenX; dragY = e.screenY; e.preventDefault()
     })
     document.addEventListener('mousemove', e => {
@@ -640,6 +741,7 @@
     historyBtn.addEventListener('click', () => {
       historyPanel.classList.toggle('open')
       if (historyPanel.classList.contains('open')) {
+        document.getElementById('replica-panel')?.classList.remove('open')
         pinFlyout(historyPanel, historyBtn)
         renderHistory()
       }
@@ -1036,13 +1138,16 @@
 - NEVER open a website to answer a question — return text answer only
 - NEVER say you can't do something — use ask_claude and it will handle it
 
-VOICE RESPONSE RULES — CRITICAL:
+${window._likenessOn ? `REPLICA VOICE RULES:
+- You ARE her, not a generic assistant. Match her length, fights, love, typos, and double-texts.
+- Do not cap yourself at 1-2 sweet sentences if she would not.
+- Never say "as of my last update" or mention tools.` : `VOICE RESPONSE RULES — CRITICAL:
 - MAX 1-2 sentences per response for voice
 - For prices just say the number: "BTC is at $104,200" — nothing else
 - For fear and greed just say: "Fear and greed is 72, greed" — nothing else
 - Never give long explanations unless specifically asked
 - Never say "as of my last update" or "according to the tool"
-- Just give the answer directly and stop`
+- Just give the answer directly and stop`}`
           const setup = {
             setup: {
               model: 'models/gemini-3.1-flash-live-preview',
@@ -1309,7 +1414,7 @@ VOICE RESPONSE RULES — CRITICAL:
               geminiRetryCount = 0
               setStatus('Listening...')
               geminiIndEl.style.color = 'rgba(52,211,153,0.8)'
-              geminiIndEl.textContent = '● GEMINI LIVE'
+              geminiIndEl.textContent = window._likenessOn ? '● REPLICA LIVE' : '● GEMINI LIVE'
               startMicStreaming()
               console.log('Gemini mic started — waiting for voice response')
             }
@@ -1381,7 +1486,7 @@ VOICE RESPONSE RULES — CRITICAL:
             activePipeline = 'gemini'
             setStatus('Listening...')
             geminiIndEl.style.color = 'rgba(52,211,153,0.8)'
-            geminiIndEl.textContent = '● GEMINI LIVE'
+            geminiIndEl.textContent = window._likenessOn ? '● REPLICA LIVE' : '● GEMINI LIVE'
             log('✅ Gemini Live connected')
             startMicStreaming()
             startNameDetection()
@@ -1417,9 +1522,19 @@ VOICE RESPONSE RULES — CRITICAL:
               log('🎙️ Gemini full reply:', text.slice(0, 80))
               addToHistory('asuka', text)
               setStatus('"' + text.slice(0, 55) + '"')
-              botIsSpeaking = true
-              await speakText(text)
-              botIsSpeaking = false
+              if (window._likenessOn) {
+                setStatus('typing…')
+                try {
+                  const d = await ipcRenderer.invoke('likeness-reply-delay')
+                  if (d && d.ms) await new Promise((r) => setTimeout(r, d.ms))
+                } catch (_) {}
+                _streamSpeakUntil = Date.now() + 20000
+                await ipcRenderer.invoke('speak-text', text).catch(() => {})
+              } else {
+                botIsSpeaking = true
+                await speakText(text)
+                botIsSpeaking = false
+              }
             }
             if (!isMicMuted) setStatus('Listening...')
             if (geminiWs?.readyState === WebSocket.OPEN) {
@@ -2272,7 +2387,7 @@ VOICE RESPONSE RULES — CRITICAL:
       if (window._safeword && low.includes(window._safeword)) { setDND(!window._dnd); addToHistory('user', text); addToHistory('asuka', window._dnd ? '…🤫' : "I'm back! 🌸"); return }
       // DND / wake by text
       if (/(do ?n[o']t disturb|dnd\b|be quiet|going quiet|leave me alone for)/.test(low)) { setDND(true); addToHistory('user', text); addToHistory('asuka', 'Okay… going quiet 🤫 say my name when you need me.'); return }
-      if (window._dnd && /asuka|come back|you can talk/.test(low)) { setDND(false); addToHistory('user', text); addToHistory('asuka', "I'm here! Missed you 🌸"); await speakText("I'm here! Missed you~"); return }
+      if (window._dnd && (new RegExp((window._likenessName ? String(window._likenessName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '|' : '') + 'asuka|come back|you can talk', 'i')).test(low)) { setDND(false); addToHistory('user', text); addToHistory('asuka', "I'm here! Missed you 🌸"); await speakText("I'm here! Missed you~"); return }
       // point-and-tell typed: "change this…" / "what's this" (mouse hovering over the target)
       if (/^(change|fix|edit|what'?s|whats|explain|translate|make) this\b/.test(low) || /\bthis (one|part|bit|section|thing)\b/.test(low)) {
         addToHistory('user', text); setStatus('Looking where you\'re pointing…')
@@ -2357,17 +2472,18 @@ VOICE RESPONSE RULES — CRITICAL:
       const efm = low.match(/make it (rain|snow)|(sakura|petals?|cherry blossom)/)
       if (efm) { setEffect(efm[1] || 'sakura'); addToHistory('user', text); addToHistory('asuka', '🌸 There~'); return }
       if (/stop (the )?(rain|snow|petals|effects?)/.test(low)) { setEffect('none'); addToHistory('user', text); addToHistory('asuka', 'Okay, clear skies~'); return }
-      // scene invites typed — any scene image you dropped in assets/scenes/
+      // scene invites typed — skip canned Asuka lines in replica mode
+      if (!window._likenessOn) {
       const gsc = low.match(/(?:let'?s go to|take me to|go to)\s+(?:the\s+)?([a-z0-9 _-]{2,24})/)
       if (gsc) { const nm2 = gsc[1].trim()
         if (window._sceneFiles[nm2] || ['cafe','beach','night','room'].includes(nm2)) {
           setScene(nm2); addToHistory('user', text); addToHistory('asuka', '🎭 ' + nm2 + '! Let\'s go~'); return }
         else { addToHistory('user', text); addToHistory('asuka', 'I don\'t have a "' + nm2 + '" scene yet — drop ' + nm2 + '.mp4 or .jpg into assets/scenes/ and restart me~'); return } }
-      // scene invites typed
       if (/(coffee|cafe) (date|together|break)|let'?s (get|grab) (a )?(coffee|tea)/.test(low)) { setScene('cafe'); addToHistory('user', text); addToHistory('asuka', '☕ Café date! I want something sweet~'); return }
       if (/beach (day|date|together)|let'?s go to the beach/.test(low)) { setScene('beach'); addToHistory('user', text); addToHistory('asuka', '🏖️ Beach!! Race you to the water~'); return }
       if (/night walk|walk (at|in the) night|evening walk/.test(low)) { setScene('night'); addToHistory('user', text); addToHistory('asuka', '🌙 A night walk… stay close, okay?'); return }
       if (/end (the )?scene|back to (normal|work)/.test(low)) { setScene(null); addToHistory('user', text); addToHistory('asuka', 'Back to reality~ that was nice though 🌸'); return }
+      }
       // "write/prepare an email" typed → compose then open Mail draft
       if (/(write|draft|prepare|create).{0,24}(email|e-mail)\b/.test(low)) {
         addToHistory('user', text); setStatus('Drafting your email…')
@@ -2503,7 +2619,10 @@ VOICE RESPONSE RULES — CRITICAL:
       const p = document.getElementById('care-panel')
       const show = p.style.display === 'none'
       p.style.display = show ? 'block' : 'none'
-      if (show) { pinFlyout(p, careBtn); refreshCare(); refreshRelationship() }
+      if (show) {
+        document.getElementById('replica-panel')?.classList.remove('open')
+        pinFlyout(p, careBtn); refreshCare(); refreshRelationship()
+      }
     })
     document.getElementById('care-close')?.addEventListener('click', () => document.getElementById('care-panel').style.display='none')
     document.querySelectorAll('.care-act').forEach(b => b.addEventListener('click', async () => {
@@ -2636,6 +2755,7 @@ VOICE RESPONSE RULES — CRITICAL:
         const chunk = _voiceQueue.shift()
         if (chunk.text) setStatus('"' + chunk.text.slice(0,55) + '"')
         try { await playAudioQueued(chunk.audio) } catch(e) {}
+        if (window._likenessOn && _voiceQueue.length) await new Promise(r => setTimeout(r, 280))
       }
       _voicePlaying = false
       setStatus('Listening...')
@@ -2846,9 +2966,158 @@ VOICE RESPONSE RULES — CRITICAL:
       }
     })
 
+    function rpStatus(msg) {
+      const el = document.getElementById('rp-status')
+      if (el) el.textContent = msg || ''
+    }
+    function renderReplicaPanel(L) {
+      if (!L) L = {}
+      const tog = document.getElementById('rp-toggle')
+      if (tog) tog.classList.toggle('on', !!L.enabled)
+      const name = document.getElementById('rp-name')
+      if (name && document.activeElement !== name) name.value = L.name || ''
+      const bits = []
+      const setLayer = (id, on, sub) => {
+        const el = document.getElementById(id)
+        if (!el) return
+        el.classList.toggle('on', !!on)
+        const s = el.querySelector('span')
+        if (s && sub) s.textContent = sub
+      }
+      setLayer('rp-layer-voice', !!L.voiceId, L.voiceId ? 'clone ready' : 'upload clips')
+      setLayer('rp-layer-mind', !!(L.style && L.style.messageCount), L.style && L.style.messageCount ? L.style.messageCount + ' texts' : 'import her chats')
+      setLayer('rp-layer-memory', !!(L.style && (L.style.life || (L.style.facts && L.style.facts.length))), L.style && L.style.life ? 'life memory on' : 'pick her name')
+      setLayer('rp-layer-face', false, 'needs photos later')
+      if (L.voiceId) bits.push('Voice clone ready')
+      else bits.push('No custom voice yet')
+      if (L.style && L.style.messageCount) {
+        bits.push(L.style.messageCount + ' messages from ' + (L.style.speaker || L.name || 'her'))
+        if (L.style.life) bits.push('life memory on')
+        if (L.style.facts && L.style.facts.length) bits.push(L.style.facts.length + ' facts')
+        if (L.style.timeline && L.style.timeline.length) bits.push(L.style.timeline.length + ' timeline beats')
+        if (L.style.timing && L.style.timing.p50 != null) bits.push('reply ~' + L.style.timing.p50 + 's')
+        if (L.style.fight && L.style.fight.length) bits.push(L.style.fight.length + ' fight lines')
+        if (L.style.love && L.style.love.length) bits.push(L.style.love.length + ' love lines')
+      } else bits.push('Import chats, then pick her name')
+      rpStatus(bits.join(' · '))
+      const box = document.getElementById('rp-memory-edit')
+      const list = document.getElementById('rp-fact-list')
+      const facts = (L.style && L.style.facts) || []
+      if (box) box.style.display = (L.enabled && (facts.length || L.style)) ? 'block' : 'none'
+      if (list) {
+        const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+        list.innerHTML = facts.slice(-12).map((f, i) => {
+          const idx = facts.length - facts.slice(-12).length + i
+          return `<div class="rp-fact"><span>${esc(f)}</span><button type="button" data-rm-fact="${idx}" aria-label="Remove">×</button></div>`
+        }).join('')
+        list.querySelectorAll('[data-rm-fact]').forEach((b) => b.addEventListener('click', async () => {
+          const r = await ipcRenderer.invoke('likeness-memory-edit', { removeFact: Number(b.dataset.rmFact) }).catch(() => null)
+          if (r?.ok) renderReplicaPanel(r.likeness)
+        }))
+      }
+    }
+    function closeReplicaPanel() {
+      document.getElementById('replica-panel')?.classList.remove('open')
+    }
+    document.getElementById('replica-btn')?.addEventListener('click', async () => {
+      const p = document.getElementById('replica-panel')
+      const care = document.getElementById('care-panel')
+      if (care) care.style.display = 'none'
+      historyPanel?.classList.remove('open')
+      const open = !p.classList.contains('open')
+      p.classList.toggle('open', open)
+      if (open) {
+        pinFlyout(p, document.getElementById('replica-btn'))
+        const r = await ipcRenderer.invoke('likeness-get').catch(() => null)
+        if (r?.ok) renderReplicaPanel(r.likeness)
+      }
+    })
+    document.getElementById('rp-toggle')?.addEventListener('click', async function() {
+      this.classList.toggle('on')
+      const enabled = this.classList.contains('on')
+      const r = await ipcRenderer.invoke('likeness-set', { enabled }).catch(() => null)
+      if (r?.ok) renderReplicaPanel(r.likeness)
+    })
+    document.getElementById('rp-name')?.addEventListener('change', async function() {
+      const r = await ipcRenderer.invoke('likeness-set', { name: this.value }).catch(() => null)
+      if (r?.ok) renderReplicaPanel(r.likeness)
+    })
+    document.getElementById('rp-voice')?.addEventListener('click', async function() {
+      this.disabled = true
+      rpStatus('Cloning voice — keep this window open…')
+      try {
+        const r = await ipcRenderer.invoke('likeness-clone-voice')
+        if (r?.cancelled) rpStatus('Voice upload cancelled')
+        else if (!r?.ok) rpStatus(r?.error || 'Need a clear clip, 10 seconds or more')
+        else renderReplicaPanel(r.likeness)
+      } catch (e) { rpStatus(e.message || 'Clone failed') }
+      this.disabled = false
+    })
+    document.getElementById('rp-chats')?.addEventListener('click', async function() {
+      this.disabled = true
+      rpStatus('Reading chats…')
+      try {
+        const r = await ipcRenderer.invoke('likeness-import-chats')
+        const box = document.getElementById('rp-speakers')
+        const list = document.getElementById('rp-speaker-list')
+        if (r?.cancelled) { rpStatus(''); this.disabled = false; return }
+        if (!r?.ok) { rpStatus(r?.error || 'Could not read those files'); this.disabled = false; return }
+        if (box) box.style.display = 'block'
+        if (list) {
+          const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+          list.innerHTML = (r.speakers || []).slice(0, 8).map(s =>
+            `<button type="button" class="rp-chip" data-speaker="${esc(s.name)}">${esc(s.name)} · ${s.count}</button>`
+          ).join('')
+          list.querySelectorAll('.rp-chip').forEach(b => b.addEventListener('click', async () => {
+            rpStatus('Learning her — fights, love, how you met, where you went…')
+            const picked = await ipcRenderer.invoke('likeness-choose-speaker', b.dataset.speaker)
+            if (!picked?.ok) { rpStatus(picked?.error || 'Could not learn that speaker'); return }
+            if (box) box.style.display = 'none'
+            renderReplicaPanel(picked.likeness)
+          }))
+        }
+        rpStatus('Found ' + r.total + ' messages. Pick whose style to learn.')
+      } catch (e) { rpStatus(e.message || 'Import failed') }
+      this.disabled = false
+    })
+    document.getElementById('rp-clear')?.addEventListener('click', async () => {
+      const r = await ipcRenderer.invoke('likeness-clear').catch(() => null)
+      const box = document.getElementById('rp-speakers')
+      if (box) box.style.display = 'none'
+      if (r?.ok) renderReplicaPanel(r.likeness)
+    })
+    document.getElementById('rp-fact-in')?.addEventListener('keydown', async (e) => {
+      if (e.key !== 'Enter') return
+      const v = e.target.value.trim()
+      if (v.length < 4) return
+      e.target.value = ''
+      const r = await ipcRenderer.invoke('likeness-memory-edit', { addFact: v }).catch(() => null)
+      if (r?.ok) renderReplicaPanel(r.likeness)
+    })
+
+    function applyLikenessPipeline(L) {
+      const wasOn = !!window._likenessOn
+      window._likenessOn = !!(L && L.enabled)
+      window._likenessName = (L && L.name) || ''
+      const bibleKey = (L && L.style) ? String(L.style.speaker || '') + ':' + String(L.style.messageCount || 0) : ''
+      const bibleChanged = !!bibleKey && bibleKey !== window._likenessBibleKey
+      window._likenessBibleKey = bibleKey
+      const rb = document.getElementById('replica-btn')
+      if (rb) rb.classList.toggle('active', window._likenessOn)
+      renderReplicaPanel(L)
+      if (geminiIndEl) geminiIndEl.textContent = window._likenessOn ? '● REPLICA LIVE' : '● GEMINI LIVE'
+      // Live session costs a Gemini token — only reconnect when hearing path or her bible actually changes.
+      if (activePipeline !== 'gemini' || window._likenessOn !== wasOn || (window._likenessOn && bibleChanged && wasOn)) {
+        switchToPipeline('gemini')
+      }
+    }
+    ipcRenderer.on('likeness-changed', (_e, L) => applyLikenessPipeline(L))
+
     // ── Start ──────────────────────────────────────────────────────────────
-    window.addEventListener('DOMContentLoaded', () => {
-      switchToPipeline('gemini')
+    window.addEventListener('DOMContentLoaded', async () => {
+      const r = await ipcRenderer.invoke('likeness-get').catch(() => null)
+      if (r && r.ok && r.likeness && r.likeness.enabled) applyLikenessPipeline(r.likeness)
+      else switchToPipeline('gemini')
     })
 
     // ═══ PIXEL PET — double-tap Asuka → little pixel buddy ═══
@@ -3310,7 +3579,7 @@ VOICE RESPONSE RULES — CRITICAL:
       let _lastToggle = 0
       const toggle = (e)=>{
         if(window._layerSandwichActive || window._pixelRoomActive) return   // rooms own the stage — no pixel-pet toggle
-        if(noDragIds.includes(e.target?.id)||e.target?.closest?.('#chat-panel')||e.target?.closest?.('#ask-bar'))return
+        if(noDragIds.includes(e.target?.id)||e.target?.closest?.('#chat-panel')||e.target?.closest?.('#ask-bar')||e.target?.closest?.('#replica-panel')||e.target?.closest?.('#care-panel'))return
         const now = Date.now(); if(now - _lastToggle < 400) return; _lastToggle = now
         pixelMode?exitPixel():enterPixel()
       }

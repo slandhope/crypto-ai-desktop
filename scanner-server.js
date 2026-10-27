@@ -21,6 +21,8 @@ const https = require('https');                       // for voice proxy
 const credits = require('./credits');                // 🎟️ credit engine
 const { resolveChatRequest, anthropicChatParams } = require('./ai-chat-utils');
 const { authRequired, authOptional, userIdOf } = require('./auth');  // 🔑 real login
+const likeness = require('./likeness');
+const crypto = require('crypto');
 const scannerPrecision = require('./scanner-precision');
 const tradingAutopilot = require('./trading-autopilot');
 const { runGrokAgent, detectGrokTask } = require('./grok-agent');
@@ -3290,15 +3292,24 @@ const TIERS = pricing.getVoiceTiers();
 const DEV_PANEL_HTML = (() => { try { return fs.readFileSync(path.join(__dirname, 'dev-panel.html'), 'utf8'); } catch (e) { return '<h1>dev-panel.html missing</h1>'; } })();
 
 const api = express();
-// Default 2mb JSON; AI media routes raise the limit per-route
-api.use(express.json({
-  limit: process.env.JSON_BODY_LIMIT || '12mb',
-  verify: (req, _res, buf) => { req.rawBodyLen = buf.length; },
-}));
+// Default 12mb JSON; voice-clone needs several clips so it gets a larger cap.
 api.use((req, res, next) => {
-  if (/^\/ai\/(voice|transcribe|image)/.test(req.path)) {
+  const limit = /^\/ai\/voice-clone/.test(req.path)
+    ? (process.env.AI_CLONE_BODY_LIMIT || '80mb')
+    : /^\/asuka\/likeness\/import/.test(req.path)
+      ? (process.env.LIKENESS_IMPORT_BODY_LIMIT || '20mb')
+      : (process.env.JSON_BODY_LIMIT || '12mb');
+  express.json({
+    limit,
+    verify: (req2, _res, buf) => { req2.rawBodyLen = buf.length; },
+  })(req, res, next);
+});
+api.use((req, res, next) => {
+  if (/^\/ai\/(voice|voice-clone|transcribe|image)/.test(req.path)) {
     const len = Number(req.headers['content-length'] || req.rawBodyLen || 0);
-    const max = Number(process.env.AI_BODY_MAX_BYTES || 12 * 1024 * 1024);
+    const max = /^\/ai\/voice-clone/.test(req.path)
+      ? Number(process.env.AI_CLONE_MAX_BYTES || 80 * 1024 * 1024)
+      : Number(process.env.AI_BODY_MAX_BYTES || 12 * 1024 * 1024);
     if (len > max) return res.status(413).json({ error: 'payload_too_large', max });
     const ct = String(req.headers['content-type'] || '');
     if (ct && !ct.includes('application/json')) {
@@ -3337,6 +3348,21 @@ api.get('/health', async (req, res) => {
     version: (() => { try { return require('./package.json').version; } catch (_) { return null; } })(),
     ts: Date.now(),
   });
+});
+
+// Phone Live2D viewer (same Huohuo model as the Mac waifu)
+api.use('/live2d/model', express.static(path.join(__dirname, 'assets', 'model')));
+api.get('/live2d/live2dcubismcore.min.js', (req, res) => {
+  res.sendFile(path.join(__dirname, 'assets', 'live2dcubismcore.min.js'));
+});
+api.get('/live2d/pixi.min.js', (req, res) => {
+  res.sendFile(path.join(__dirname, 'node_modules', 'pixi.js', 'dist', 'browser', 'pixi.min.js'));
+});
+api.get('/live2d/cubism4.min.js', (req, res) => {
+  res.sendFile(path.join(__dirname, 'node_modules', 'pixi-live2d-display', 'dist', 'cubism4.min.js'));
+});
+api.get('/live2d/view.html', (req, res) => {
+  res.sendFile(path.join(__dirname, 'assets', 'live2d-phone.html'));
 });
 api.get('/signals', authRequired, (req, res) => { try { res.json(loadDailySignals()); } catch (e) { res.json({ signals: [] }); } });
 api.get('/trades', authRequired, (req, res) => { try { res.json(loadPaperTrades()); } catch (e) { res.json({ trades: [] }); } });
@@ -3556,14 +3582,44 @@ async function handleAiChat(req, res) {
   const spent = await credits.spend(uid, act, units || 1);
   if (!spent.ok) return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
   try {
+    let sys = system;
+    let replica = null;
+    try {
+      const state = await require('./db').getAsukaState(uid);
+      const like = state && state.memory && state.memory.likeness;
+      if (like && like.enabled) {
+        const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+        const userText = typeof lastUser?.content === 'string' ? lastUser.content : '';
+        let pool = (like.style && Array.isArray(like.style.recall) && like.style.recall) || [];
+        try {
+          const arch = await require('./db').getLikenessArchive(uid);
+          if (arch && arch.messages && arch.messages.length) pool = arch.messages;
+        } catch (_) {}
+        const hits = pool.length ? likeness.retrieveFromArchive(pool, like.name || (like.style && like.style.speaker), userText, 18) : '';
+        sys = `You are ${like.name || 'her'} in a private chat with him. Replica mode — ignore the default Asuka script.\n` + likeness.likenessSystemAddon(like, userText, hits);
+        replica = {
+          on: true,
+          name: like.name || (like.style && like.style.speaker) || 'her',
+          delayMs: likeness.replyDelayMs(like),
+          voiceId: like.voiceId || null,
+        };
+      }
+    } catch (_) {}
     const resp = await anthropic.messages.create(anthropicChatParams({
-      system,
+      system: sys,
       messages: msgs.length ? msgs : [{ role: 'user', content: 'Hello' }],
       model: routed.model,
-      max_tokens: routed.max_tokens,
+      max_tokens: replica ? Math.max(routed.max_tokens, 450) : routed.max_tokens,
     }));
+    let content = resp.content;
+    if (replica) {
+      const text = extractClaudeText(resp);
+      const bubbles = likeness.splitReply(text, true);
+      content = [{ type: 'text', text: bubbles.join('\n\n') }];
+    }
     res.json({
-      content: resp.content,
+      content,
+      replica,
       balance: await credits.balance(uid),
       model: routed.model,
       max_tokens: routed.max_tokens,
@@ -3629,14 +3685,43 @@ async function handleAsukaMobileChat(req, res) {
   const spent = await credits.spend(uid, 'chat', body.units || 1);
   if (!spent.ok) return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
   try {
+    let system = body.system || mobileAsukaSystem(body.personality);
+    try {
+      const state = await require('./db').getAsukaState(uid);
+      const like = state && state.memory && state.memory.likeness;
+      if (like && like.enabled) {
+        const lastUser = [...(body.messages || [])].reverse().find((m) => m && (m.role === 'user' || m.role === 'human'));
+        const userText = lastUser && (lastUser.text || lastUser.content) || '';
+        const recall = (like.style && Array.isArray(like.style.recall) && like.style.recall) || [];
+        let pool = recall;
+        try {
+          const arch = await require('./db').getLikenessArchive(uid);
+          if (arch && arch.messages && arch.messages.length) pool = arch.messages;
+        } catch (_) {}
+        const archiveHits = pool.length ? likeness.retrieveFromArchive(pool, like.name || (like.style && like.style.speaker), userText, 18) : '';
+        system = `You are ${like.name || 'her'} in a private chat with him. Replica mode — ignore the default Asuka script.\n` + likeness.likenessSystemAddon(like, userText, archiveHits);
+        req._replica = like;
+      }
+    } catch (_) {}
     const resp = await anthropic.messages.create(anthropicChatParams({
-      system: body.system || mobileAsukaSystem(body.personality),
+      system,
       messages,
       model: routed.model,
       max_tokens: routed.max_tokens,
     }));
     const reply = extractClaudeText(resp);
-    res.json({ reply, content: resp.content, balance: await credits.balance(uid), model: routed.model, max_tokens: routed.max_tokens, tier: routed.tier });
+    const like = req._replica;
+    const payload = { reply, content: resp.content, balance: await credits.balance(uid), model: routed.model, max_tokens: routed.max_tokens, tier: routed.tier };
+    if (like && like.enabled) {
+      payload.bubbles = likeness.splitReply(reply, true);
+      payload.replica = {
+        on: true,
+        name: like.name || (like.style && like.style.speaker) || 'her',
+        delayMs: likeness.replyDelayMs(like),
+        voiceId: like.voiceId || null,
+      };
+    }
+    res.json(payload);
   } catch (e) {
     await credits.refund(uid, spent.charged).catch(() => {});
     res.status(500).json({ error: 'ai_failed', detail: e.message });
@@ -3644,8 +3729,315 @@ async function handleAsukaMobileChat(req, res) {
 }
 api.post('/asuka/chat', authRequired, handleAsukaMobileChat);
 
+function publicLikeness(like) {
+  const L = { ...likeness.emptyLikeness(), ...(like || {}) };
+  const st = L.style ? { ...L.style } : null;
+  if (st) {
+    st.recallCount = Array.isArray(st.recall) ? st.recall.length : 0;
+    st.corpusCount = Array.isArray(st.corpus) ? st.corpus.length : 0;
+    delete st.recall;
+    delete st.corpus;
+    delete st.pairs;
+  }
+  return {
+    enabled: !!L.enabled,
+    name: L.name || '',
+    voiceId: L.voiceId || null,
+    voiceLabel: L.voiceLabel || '',
+    style: st,
+    updatedAt: L.updatedAt || 0,
+    completeness: likeness.cloneCompleteness(L),
+  };
+}
+async function readUserLikeness(uid) {
+  const dbx = require('./db');
+  const state = await dbx.getAsukaState(uid);
+  return {
+    state,
+    like: { ...likeness.emptyLikeness(), ...((state.memory && state.memory.likeness) || {}) },
+  };
+}
+async function writeUserLikeness(uid, next) {
+  const dbx = require('./db');
+  const state = await dbx.getAsukaState(uid);
+  const likenessNext = { ...likeness.emptyLikeness(), ...((state.memory && state.memory.likeness) || {}), ...next, updatedAt: Date.now() };
+  const memory = { ...(state.memory || {}), likeness: likenessNext };
+  await dbx.saveAsukaState(uid, { ...state, memory });
+  return likenessNext;
+}
+
+api.get('/asuka/likeness', authRequired, async (req, res) => {
+  try {
+    const { like } = await readUserLikeness(userIdOf(req));
+    res.json({ ok: true, likeness: publicLikeness(like) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/set', authRequired, async (req, res) => {
+  try {
+    const patch = req.body || {};
+    const allowed = {};
+    if (typeof patch.enabled === 'boolean') allowed.enabled = patch.enabled;
+    if (patch.name != null) allowed.name = String(patch.name).trim().slice(0, 48);
+    if (patch.voiceId != null) allowed.voiceId = String(patch.voiceId).slice(0, 80);
+    if (patch.voiceLabel != null) allowed.voiceLabel = String(patch.voiceLabel).trim().slice(0, 48);
+    const next = await writeUserLikeness(userIdOf(req), allowed);
+    res.json({ ok: true, likeness: publicLikeness(next) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/memory', authRequired, async (req, res) => {
+  try {
+    const { like } = await readUserLikeness(userIdOf(req));
+    const next = await writeUserLikeness(userIdOf(req), likeness.applyMemoryEdit(like, req.body || {}));
+    res.json({ ok: true, likeness: publicLikeness(next) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/clear', authRequired, async (req, res) => {
+  try {
+    const uid = userIdOf(req);
+    const dbx = require('./db');
+    await dbx.clearLikenessArchive(uid);
+    const next = await writeUserLikeness(uid, likeness.emptyLikeness());
+    res.json({ ok: true, likeness: publicLikeness(next) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/import', authRequired, async (req, res) => {
+  try {
+    const uid = userIdOf(req);
+    const dbx = require('./db');
+    await dbx.upsertUser(uid, req.user.email, req.user.name);
+    const files = Array.isArray(req.body && req.body.files) ? req.body.files : [];
+    const blobs = files.length ? files : [{ name: 'paste.txt', text: (req.body && req.body.text) || '' }];
+    const merged = [];
+    const report = [];
+    for (const f of blobs) {
+      const raw = String(f.text || f.content || '');
+      if (!raw.trim()) continue;
+      if (raw.length > 8 * 1024 * 1024) return res.status(413).json({ error: 'file_too_large' });
+      const parsed = likeness.parseChatText(raw);
+      report.push({ name: String(f.name || 'chat.txt').slice(0, 80), messages: parsed.total });
+      merged.push(...parsed.messages);
+    }
+    if (!merged.length) {
+      return res.status(400).json({ error: 'no_messages', message: 'No chat lines found. Export WhatsApp as .txt without media.' });
+    }
+    const messages = merged.slice(-40000);
+    const counts = {};
+    for (const m of messages) counts[m.speaker] = (counts[m.speaker] || 0) + 1;
+    const speakers = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([name, count]) => ({ name, count }));
+    await dbx.saveLikenessArchive(uid, { messages, speaker: '', him: '' });
+    res.json({ ok: true, speakers, total: messages.length, files: report });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/choose', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const spent = await credits.spend(uid, 'chat', 2);
+  if (!spent.ok) return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
+  try {
+    const dbx = require('./db');
+    const arch = await dbx.getLikenessArchive(uid);
+    const msgs = arch.messages || [];
+    if (!msgs.length) {
+      await credits.refund(uid, spent.charged).catch(() => {});
+      return res.status(400).json({ error: 'no_archive', message: 'Import chats first.' });
+    }
+    const who = likeness.normalizeSpeaker(req.body && req.body.speaker);
+    const style = likeness.extractStyle(msgs, who);
+    if (!style) {
+      await credits.refund(uid, spent.charged).catch(() => {});
+      return res.status(400).json({ error: 'no_speaker', message: 'No messages for that name.' });
+    }
+    const lifePack = likeness.extractLifeDigest(msgs, who);
+    try {
+      const digest = likeness.personaDigest(style) + '\n\nRELATIONSHIP MEMORY SOURCE:\n' + lifePack.digest;
+      const resp = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 3500,
+        system: likeness.BIBLE_SYSTEM,
+        messages: [{ role: 'user', content: digest }],
+      });
+      likeness.applyBibleToStyle(style, likeness.parseBibleJson(extractClaudeText(resp)));
+    } catch (err) {
+      console.warn('likeness bible:', err.message);
+      likeness.applyBibleToStyle(style, null);
+    }
+    style.recall = likeness.compactRecall(msgs, who);
+    await dbx.saveLikenessArchive(uid, { messages: msgs, speaker: who, him: lifePack.him, from: lifePack.from, to: lifePack.to });
+    const { like } = await readUserLikeness(uid);
+    const next = await writeUserLikeness(uid, { ...like, enabled: true, name: who, style });
+    res.json({ ok: true, likeness: publicLikeness(next), balance: await credits.balance(uid) });
+  } catch (e) {
+    await credits.refund(uid, spent.charged).catch(() => {});
+    res.status(500).json({ error: 'learn_failed', detail: e.message });
+  }
+});
+
 api.get('/me', authRequired, (req, res) => {
   res.json({ userId: req.user.userId, email: req.user.email, name: req.user.name, via: req.user.via });
+});
+
+const CARE_TIERS = [
+  { level: 1, name: 'Acquaintance', xp: 0 },
+  { level: 2, name: 'Friend', xp: 100 },
+  { level: 3, name: 'Close', xp: 300 },
+  { level: 4, name: 'Trusted', xp: 600 },
+  { level: 5, name: 'Cherished', xp: 1000 },
+  { level: 6, name: 'Devoted', xp: 1600 },
+  { level: 7, name: 'Soulbound', xp: 2500 },
+];
+function careTierOf(xp) {
+  let cur = CARE_TIERS[0];
+  for (const t of CARE_TIERS) if (xp >= t.xp) cur = t;
+  return cur;
+}
+function readCareBlob(state) {
+  const c = (state.cosmetics && state.cosmetics.care) || {};
+  const care = {
+    hunger: c.hunger != null ? c.hunger : 80,
+    happiness: c.happiness != null ? c.happiness : 85,
+    cleanliness: c.cleanliness != null ? c.cleanliness : 90,
+    affection: c.affection != null ? c.affection : 0,
+    streak: c.streak || 0,
+    lastCareDay: c.lastCareDay || null,
+    lastTick: c.lastTick || Date.now(),
+  };
+  const hoursSince = (Date.now() - care.lastTick) / 3600000;
+  if (hoursSince > 0.1) {
+    care.hunger = Math.max(0, care.hunger - hoursSince * 4);
+    care.cleanliness = Math.max(0, care.cleanliness - hoursSince * 2);
+    care.happiness = Math.max(0, Math.min(100, care.happiness - hoursSince * 1.5));
+    care.lastTick = Date.now();
+  }
+  return care;
+}
+function publicCare(state, care) {
+  const xp = state.bond || 0;
+  const tier = careTierOf(xp);
+  const next = CARE_TIERS.find((t) => t.xp > xp) || null;
+  const span = next ? (next.xp - tier.xp) : 1;
+  return {
+    hunger: care.hunger, happiness: care.happiness, cleanliness: care.cleanliness, affection: care.affection,
+    streak: care.streak, coins: state.coins || 0, bondXP: xp,
+    tier, next, toNext: next ? Math.max(0, next.xp - xp) : 0,
+    progress: next ? Math.max(0, Math.min(100, ((xp - tier.xp) / span) * 100)) : 100,
+  };
+}
+async function persistCare(uid, state, care, extra = {}) {
+  const cosmetics = { ...(state.cosmetics || {}), care: { ...care, lastTick: Date.now() } };
+  return require('./db').saveAsukaState(uid, { ...state, ...extra, cosmetics });
+}
+
+api.get('/asuka/care', authRequired, async (req, res) => {
+  try {
+    const uid = userIdOf(req);
+    const state = await require('./db').getAsukaState(uid);
+    const care = readCareBlob(state);
+    await persistCare(uid, state, care);
+    res.json({ ok: true, care: publicCare(state, care) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+api.post('/asuka/care', authRequired, async (req, res) => {
+  try {
+    const uid = userIdOf(req);
+    const action = String((req.body && req.body.action) || '');
+    const dbx = require('./db');
+    const state = await dbx.getAsukaState(uid);
+    const care = readCareBlob(state);
+    const today = new Date().toDateString();
+    let newDay = false;
+    if (care.lastCareDay !== today) {
+      const yest = new Date(Date.now() - 864e5).toDateString();
+      care.streak = care.lastCareDay === yest ? (care.streak || 0) + 1 : 1;
+      care.lastCareDay = today;
+      newDay = true;
+      state.coins = (state.coins || 0) + 10 + Math.min(care.streak, 20);
+    }
+    let msg = 'ok';
+    if (action === 'feed') {
+      care.hunger = Math.min(100, care.hunger + 30);
+      care.happiness = Math.min(100, care.happiness + 8);
+      care.affection = Math.min(100, care.affection + 3);
+      msg = 'Yummy — thank you for feeding me.';
+    } else if (action === 'pat') {
+      care.happiness = Math.min(100, care.happiness + 15);
+      care.affection = Math.min(100, care.affection + 5);
+      msg = 'Headpats. That feels nice.';
+    } else if (action === 'clean') {
+      care.cleanliness = Math.min(100, care.cleanliness + 40);
+      care.happiness = Math.min(100, care.happiness + 6);
+      care.affection = Math.min(100, care.affection + 2);
+      msg = 'All fresh and clean.';
+    } else if (action === 'play') {
+      care.happiness = Math.min(100, care.happiness + 20);
+      care.hunger = Math.max(0, care.hunger - 5);
+      care.affection = Math.min(100, care.affection + 6);
+      state.coins = (state.coins || 0) + 5;
+      msg = 'Playtime. That was fun.';
+    } else return res.status(400).json({ error: 'bad_action' });
+    const xpGain = { feed: 8, pat: 15, clean: 6, play: 12 }[action] || 5;
+    const before = careTierOf(state.bond || 0);
+    state.bond = (state.bond || 0) + xpGain;
+    const after = careTierOf(state.bond);
+    let leveledUp = false;
+    if (after.level > before.level) {
+      leveledUp = true;
+      state.coins = (state.coins || 0) + after.level * 50;
+      msg = "We're now " + after.name + '.';
+    }
+    const saved = await persistCare(uid, state, care, { bond: state.bond, coins: state.coins });
+    res.json({ ok: true, message: msg, newDay, leveledUp, care: publicCare(saved, readCareBlob(saved)) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+api.get('/asuka/study', authRequired, async (req, res) => {
+  try {
+    const state = await require('./db').getAsukaState(userIdOf(req));
+    const lib = (state.lessons && state.lessons.studyLibrary) || { lessons: [], streak: 0 };
+    res.json({
+      ok: true,
+      streak: lib.streak || 0,
+      lastStudyDay: lib.lastStudyDay || null,
+      lessons: (lib.lessons || []).slice(0, 20).map((l) => ({
+        id: l.id, topic: l.topic, beatCount: l.beatCount || (l.beats || []).length, ts: l.ts,
+      })),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+api.post('/asuka/study/ask', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const question = String((req.body && req.body.question) || '').trim();
+  if (!question) return res.status(400).json({ error: 'no_question' });
+  const spent = await credits.spend(uid, 'chat', 1);
+  if (!spent.ok) return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
+  try {
+    const topic = String((req.body && req.body.topic) || 'general').slice(0, 80);
+    const resp = await anthropic.messages.create({
+      model: 'claude-haiku-4-5-20251001',
+      max_tokens: 400,
+      system: `You are Asuka, a warm anime study companion. Answer the student's question briefly and clearly (2-4 sentences), in character, based on the lesson topic "${topic}". Use **bold** for key terms.`,
+      messages: [{ role: 'user', content: question.slice(0, 2000) }],
+    });
+    res.json({ ok: true, answer: extractClaudeText(resp), balance: await credits.balance(uid) });
+  } catch (e) {
+    await credits.refund(uid, spent.charged).catch(() => {});
+    res.status(500).json({ error: 'study_failed', detail: e.message });
+  }
 });
 
 // Precision scoreboard (math-first scanner measurement)
@@ -3749,6 +4141,8 @@ api.post('/ai/transcribe', authRequired, async (req, res) => {
   const uid = userIdOf(req);
   const { audioBase64 } = req.body || {};
   if (!audioBase64) return res.status(400).json({ error: 'no_audio' });
+  const mime = String(req.body.mime || 'audio/webm').slice(0, 80);
+  const filename = /mp4|m4a|aac/i.test(mime) ? 'audio.m4a' : /wav/i.test(mime) ? 'audio.wav' : 'audio.webm';
   const pre = await credits.check(uid, 'chat', 1);   // transcription ~ chat cost (editable)
   if (!pre.ok) return res.status(402).json({ error: pre.reason, message: pre.message, balance: await credits.balance(uid) });
   try {
@@ -3759,7 +4153,7 @@ api.post('/ai/transcribe', authRequired, async (req, res) => {
       try {
         const dg = await new Promise((resolve, reject) => {
           const r = https.request({ method: 'POST', hostname: 'api.deepgram.com', path: '/v1/listen?model=nova-2&smart_format=true',
-            headers: { 'Authorization': 'Token ' + dgKey, 'Content-Type': 'audio/webm', 'Content-Length': audio.length }, timeout: 15000 },
+            headers: { 'Authorization': 'Token ' + dgKey, 'Content-Type': mime, 'Content-Length': audio.length }, timeout: 15000 },
             (r2) => { let o=''; r2.on('data',c=>o+=c); r2.on('end',()=>resolve(o)); });
           r.on('error', reject); r.on('timeout', () => { r.destroy(); reject(new Error('dg timeout')); });
           r.write(audio); r.end();
@@ -3773,7 +4167,7 @@ api.post('/ai/transcribe', authRequired, async (req, res) => {
     const oaKey = await getSecret('OPENAI_API_KEY').catch(() => process.env.OPENAI_API_KEY);
     if (oaKey) {
       const form = new FormData();
-      form.append('file', new Blob([audio], { type: 'audio/webm' }), 'audio.webm');
+      form.append('file', new Blob([audio], { type: mime }), filename);
       form.append('model', 'whisper-1');
       const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { 'Authorization': 'Bearer ' + oaKey }, body: form });
       if (r.ok) { const j = await r.json(); if (j.text) { await credits.charge(uid, 'chat', 1); return res.json({ text: j.text, balance: await credits.balance(uid) }); } }
@@ -3823,8 +4217,15 @@ api.post('/ai/voice', authRequired, async (req, res) => {
 
   try {
     const apiKey = await getSecret('ELEVENLABS_API_KEY').catch(() => process.env.ELEVENLABS_API_KEY);
-    // pick the voice: explicit voiceId → per-character env (VOICE_ID_<CHARACTER>) → default
+    let likeVoiceId = null;
+    try {
+      const st = await require('./db').getAsukaState(uid);
+      const like = st && st.memory && st.memory.likeness;
+      if (like && like.enabled && like.voiceId) likeVoiceId = like.voiceId;
+    } catch (_) {}
+    // pick the voice: explicit voiceId → replica clone → per-character env → default
     let voiceId = reqVoiceId
+      || likeVoiceId
       || (character && process.env['VOICE_ID_' + String(character).toUpperCase()])
       || process.env.VOICE_ID
       || 'TmK7x2BFDD7TOVlR69J2';
@@ -3834,13 +4235,14 @@ api.post('/ai/voice', authRequired, async (req, res) => {
     }
 
     const isMommy = personality === 'mommy';
+    const likenessVoice = !!req.body.likeness || !!reqVoiceId || !!likeVoiceId;
     const payload = {
       text: text.trim().slice(0, 800),
-      model_id: 'eleven_flash_v2_5',
+      model_id: likenessVoice ? 'eleven_multilingual_v2' : 'eleven_flash_v2_5',
       voice_settings: {
-        stability: isMommy ? 0.75 : 0.45,
-        similarity_boost: isMommy ? 0.85 : 0.82,
-        style: 0,
+        stability: likenessVoice ? 0.28 : (isMommy ? 0.75 : 0.45),
+        similarity_boost: likenessVoice ? 0.92 : (isMommy ? 0.85 : 0.82),
+        style: likenessVoice ? 0.35 : 0,
         use_speaker_boost: true,
       },
     };
@@ -3848,9 +4250,9 @@ api.post('/ai/voice', authRequired, async (req, res) => {
 
     const audio = await new Promise((resolve, reject) => {
       const r = https.request({
-        hostname: 'api.elevenlabs.io', path: `/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`, method: 'POST',
+        hostname: 'api.elevenlabs.io', path: `/v1/text-to-speech/${voiceId}?output_format=${likenessVoice ? 'mp3_44100_192' : 'mp3_44100_128'}`, method: 'POST',
         headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-        timeout: 10000,
+        timeout: likenessVoice ? 25000 : 10000,
       }, (r2) => {
         const chunks = [];
         r2.on('data', c => chunks.push(c));
@@ -3873,6 +4275,90 @@ api.post('/ai/voice', authRequired, async (req, res) => {
   } catch (e) {
     await credits.refund(uid, spent.charged).catch(() => {});
     res.status(500).json({ error: 'voice_failed', detail: e.message });
+  }
+});
+
+function _elMultipart(fields, files) {
+  const boundary = '----AsukaVoice' + crypto.randomBytes(12).toString('hex');
+  const chunks = [];
+  for (const [k, v] of Object.entries(fields || {})) {
+    chunks.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + String(v) + '\r\n'));
+  }
+  for (const f of files || []) {
+    chunks.push(Buffer.from(
+      '--' + boundary + '\r\nContent-Disposition: form-data; name="files"; filename="' +
+      String(f.name || 'sample.mp3').replace(/"/g, '') + '"\r\nContent-Type: ' + (f.mime || 'audio/mpeg') + '\r\n\r\n'
+    ));
+    chunks.push(f.buf);
+    chunks.push(Buffer.from('\r\n'));
+  }
+  chunks.push(Buffer.from('--' + boundary + '--\r\n'));
+  return { boundary, body: Buffer.concat(chunks) };
+}
+
+// Instant-clone a custom voice from user-supplied samples (ElevenLabs).
+api.post('/ai/voice-clone', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const { name, samples } = req.body || {};
+    const clips = Array.isArray(samples) ? samples.slice(0, 5) : [];
+  if (!clips.length) return res.status(400).json({ error: 'no_samples' });
+  const spent = await credits.spend(uid, 'voice_minute', 5);
+  if (!spent.ok) {
+    return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
+  }
+  try {
+    const apiKey = await getSecret('ELEVENLABS_API_KEY').catch(() => process.env.ELEVENLABS_API_KEY);
+    if (!apiKey) {
+      await credits.refund(uid, spent.charged).catch(() => {});
+      return res.status(500).json({ error: 'voice_unavailable' });
+    }
+    const files = [];
+    for (const s of clips) {
+      const buf = Buffer.from(String(s.audioBase64 || ''), 'base64');
+      if (buf.length < 4000 || buf.length > 12 * 1024 * 1024) continue;
+      files.push({ name: String(s.name || 'sample.mp3').slice(0, 80), mime: s.mime || 'audio/mpeg', buf });
+    }
+    if (!files.length) {
+      await credits.refund(uid, spent.charged).catch(() => {});
+      return res.status(400).json({ error: 'samples_too_small' });
+    }
+    const label = String(name || 'asuka-likeness').replace(/[^\w\s-]/g, '').trim().slice(0, 40) || 'asuka-likeness';
+    const mp = _elMultipart({
+      name: label,
+      description: 'Asuka likeness clone',
+      remove_background_noise: 'true',
+    }, files);
+    const voiceId = await new Promise((resolve, reject) => {
+      const r = https.request({
+        hostname: 'api.elevenlabs.io',
+        path: '/v1/voices/add',
+        method: 'POST',
+        headers: {
+          'xi-api-key': apiKey,
+          'Content-Type': 'multipart/form-data; boundary=' + mp.boundary,
+          'Content-Length': mp.body.length,
+        },
+        timeout: 60000,
+      }, (r2) => {
+        const chunks = [];
+        r2.on('data', (c) => chunks.push(c));
+        r2.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let j = {};
+          try { j = JSON.parse(raw); } catch (_) {}
+          if (r2.statusCode === 200 && (j.voice_id || j.voiceId)) return resolve(j.voice_id || j.voiceId);
+          console.error('EL clone error', r2.statusCode, raw.slice(0, 240));
+          reject(new Error(j.detail && j.detail.message ? j.detail.message : ('el clone ' + r2.statusCode)));
+        });
+      });
+      r.on('error', reject);
+      r.on('timeout', () => { r.destroy(); reject(new Error('clone timeout')); });
+      r.write(mp.body); r.end();
+    });
+    res.json({ voiceId, balance: await credits.balance(uid) });
+  } catch (e) {
+    await credits.refund(uid, spent.charged).catch(() => {});
+    res.status(500).json({ error: 'clone_failed', detail: e.message });
   }
 });
 

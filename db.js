@@ -140,5 +140,31 @@ async function allCreditRows() {
   return r.rows;
 }
 
+async function getLikenessArchive(userId) {
+  const r = await pool.query('SELECT speaker, him, messages, updated_at FROM likeness_archive WHERE user_id=$1', [userId]);
+  if (!r.rows.length) return { speaker: '', him: '', messages: [], updatedAt: 0 };
+  const row = r.rows[0];
+  return {
+    speaker: row.speaker || '',
+    him: row.him || '',
+    messages: Array.isArray(row.messages) ? row.messages : [],
+    updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : 0,
+  };
+}
+async function saveLikenessArchive(userId, arch) {
+  const messages = (arch.messages || []).slice(-40000);
+  await pool.query(
+    `INSERT INTO likeness_archive (user_id, speaker, him, messages, updated_at)
+     VALUES ($1,$2,$3,$4,NOW())
+     ON CONFLICT (user_id) DO UPDATE SET speaker=$2, him=$3, messages=$4, updated_at=NOW()`,
+    [userId, String(arch.speaker || ''), String(arch.him || ''), JSON.stringify(messages)]
+  );
+  return getLikenessArchive(userId);
+}
+async function clearLikenessArchive(userId) {
+  await pool.query('DELETE FROM likeness_archive WHERE user_id=$1', [userId]);
+}
+
 module.exports = { pool, initDB, upsertUser, getAsukaState, saveAsukaState, patchAsukaState,
+  getLikenessArchive, saveLikenessArchive, clearLikenessArchive,
   getCreditRow, saveCreditRow, allCreditRows };

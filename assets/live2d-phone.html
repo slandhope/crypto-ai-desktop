@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  canvas { width: 100%; height: 100%; display: block; background: transparent; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="/live2d/live2dcubismcore.min.js"></script>
+<script src="/live2d/pixi.min.js"></script>
+<script src="/live2d/cubism4.min.js"></script>
+<script>
+(async () => {
+  try {
+    if (!window.PIXI || !window.PIXI.live2d) throw new Error('Live2D plugin missing');
+    const { Live2DModel } = PIXI.live2d;
+    const canvas = document.getElementById('c');
+    const w = window.innerWidth || 240;
+    const h = window.innerHeight || 320;
+    canvas.width = w; canvas.height = h;
+    const app = new PIXI.Application({
+      view: canvas, autoStart: true, transparent: true, backgroundAlpha: 0,
+      width: w, height: h, powerPreference: 'low-power'
+    });
+    if (app.ticker) app.ticker.maxFPS = 30;
+    const model = await Promise.race([
+      Live2DModel.from('/live2d/model/huohuo.model3.json'),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 20000))
+    ]);
+    app.stage.addChild(model);
+    model.anchor.set(0.5, 1);
+    model.x = w / 2;
+    model.y = h + 8;
+    model.scale.set(h / 7800);
+    try { model.motion('idle'); } catch (e) {}
+    const look = (x, y) => {
+      try {
+        const core = model.internalModel.coreModel;
+        core.setParameterValueById('ParamEyeBallX', x);
+        core.setParameterValueById('ParamEyeBallY', -y);
+        core.setParameterValueById('ParamAngleX', x * 16);
+        core.setParameterValueById('ParamAngleY', -y * 10);
+      } catch (e) {}
+    };
+    document.addEventListener('pointermove', (e) => {
+      look((e.clientX / window.innerWidth - 0.5) * 2, (e.clientY / window.innerHeight - 0.5) * 2);
+    });
+    window.addEventListener('resize', () => {
+      const nw = window.innerWidth, nh = window.innerHeight;
+      if (nw < 10 || nh < 10) return;
+      app.renderer.resize(nw, nh);
+      model.x = nw / 2;
+      model.y = nh + 8;
+      model.scale.set(nh / 7800);
+    });
+  } catch (e) {
+    document.body.style.color = 'rgba(240,230,216,0.7)';
+    document.body.style.font = '12px system-ui';
+    document.body.textContent = 'Live2D loading…';
+  }
+})();
+</script>
+</body>
+</html>

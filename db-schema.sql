@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS trading_blobs (
   updated_at  TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- ── LIKENESS ARCHIVE: full chat dump for phone-only clone (not in asuka_state) ──
+CREATE TABLE IF NOT EXISTS likeness_archive (
+  user_id     VARCHAR(255) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  speaker     TEXT DEFAULT '',
+  him         TEXT DEFAULT '',
+  messages    JSONB DEFAULT '[]',
+  updated_at  TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- ── indexes for the queries the servers actually run ──
 CREATE INDEX IF NOT EXISTS idx_user_data_updated  ON user_data(updated_at);
 CREATE INDEX IF NOT EXISTS idx_asuka_updated       ON asuka_state(updated_at);

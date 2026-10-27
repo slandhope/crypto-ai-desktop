@@ -17,6 +17,7 @@ const toolBroker = require('./tool-broker');
 const tgAdmin = require('./telegram-admin');
 const tgGroupMod = require('./tg-group-mod');
 const asukaChars = require('./characters');
+const likeness = require('./likeness');
 const scannerPrecision = require('./scanner-precision');
 const tradingAutopilot = require('./trading-autopilot');
 const _tgModRt = tgGroupMod.createModRuntime();
@@ -76,6 +77,7 @@ const SETTINGS_FILE     = path.join(DATA_DIR, 'settings.json');
 const NOTES_FILE        = path.join(DATA_DIR, 'notes.json');
 const VOICE_JOURNAL_FILE= path.join(DATA_DIR, 'voice-journal.json');
 const CHAT_LOG_FILE     = path.join(DATA_DIR, 'chat-log.json');
+const LIKENESS_ARCHIVE_FILE = path.join(DATA_DIR, 'likeness-archive.json');
 const EPISODES_FILE     = path.join(DATA_DIR, 'episodes.json');
 const CHECKLIST_FILE    = path.join(DATA_DIR, 'checklist.json');
 const GAS_SPEND_FILE    = path.join(DATA_DIR, 'gas-spend.json');
@@ -474,6 +476,7 @@ function appendChatMessage(role, text) {
   log.push(entry);
   if (log.length > 5000) trimChatLog(log);
   saveChatLog(log);
+  try { appendLikenessArchiveLive(role, text, entry.ts); } catch (_) {}
   if (mainWindow) mainWindow.webContents.send('chat-log-updated', log);
   setImmediate(() => { try { autoLearnFromChat(role, text); } catch (e) {} });
   return entry;
@@ -637,16 +640,24 @@ async function getVoiceAudioFast(text) {
   try {
     const token = await asukaAuth.getIdToken();
     if (!token) return null;
-    const _isMommy = (() => { try { return loadMemory().personality === 'mommy'; } catch (e) { return false; } })();
+    const memVoice = (() => { try { return loadMemory(); } catch (e) { return {}; } })();
+    const _isMommy = memVoice.personality === 'mommy';
+    const customVoice = memVoice.likeness && memVoice.likeness.enabled && memVoice.likeness.voiceId
+      ? memVoice.likeness.voiceId : null;
     const base = require('./api-base').getApiBase();
     const url = new URL(base + '/ai/voice');
     const lib = url.protocol === 'https:' ? require('https') : require('http');
-    const body = JSON.stringify({ text: text.trim().slice(0, 800), personality: _isMommy ? 'mommy' : 'default' });
+    const body = JSON.stringify({
+      text: text.trim().slice(0, 800),
+      personality: _isMommy ? 'mommy' : 'default',
+      voiceId: customVoice || undefined,
+      likeness: !!customVoice,
+    });
     return await new Promise((resolve) => {
       const req = lib.request({
         hostname: url.hostname, port: url.port || (url.protocol === 'https:' ? 443 : 80), path: url.pathname, method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token, 'Content-Length': Buffer.byteLength(body) },
-        timeout: 12000,
+        timeout: customVoice ? 22000 : 12000,
       }, (res) => {
         let data = '';
         res.on('data', c => data += c);
@@ -675,7 +686,8 @@ async function getVoiceAudio(text) {
 // This is the KEY function for instant response feel
 async function streamVoiceResponse(reply, windowRef) {
   if (!reply || !windowRef) return;
-  const sentences = splitSentences(reply);
+  const likeOn = (() => { try { return !!(loadMemory().likeness && loadMemory().likeness.enabled); } catch (e) { return false; } })();
+  const sentences = likeness.splitReply(reply, likeOn);
   if (!sentences.length) return;
 
   console.log(`🔊 Streaming ${sentences.length} sentences`);
@@ -731,10 +743,24 @@ TUTOR MODE IS ON: when they ask you to explain, solve, or answer any learning qu
   };
 
   const _set = loadSettings();
-  const charName = String(_set.characterName || _set.characterName || 'Asuka').trim() || 'Asuka';
+  const like = mem.likeness && mem.likeness.enabled ? mem.likeness : null;
+  const charName = like && like.name
+    ? String(like.name).trim()
+    : (String(_set.characterName || _set.characterName || 'Asuka').trim() || 'Asuka');
   const charId = _set.characterId || _set.characterId || 'asuka';
   const levelKey = mem.learningLevel || mem.learningLevel || 'intermediate';
   const personalityKey = mem.personality || 'chill';
+  const likenessBlock = likeness.likenessSystemAddon(like, global._lastUserMessage, likenessArchiveHits(global._lastUserMessage));
+
+  if (like) {
+    const facts = (() => { try { return getUserProfile().facts.slice(-15).join('; '); } catch (e) { return ''; } })();
+    return `You are ${charName}.
+${sec.safetySystemAddon()}
+${likenessBlock}
+He is: ${mem.name || 'him'}. Known facts: ${facts || 'use the chats'}.
+Ignore the default Asuka girlfriend script. Do not be generically sweet if she would not be. Do not lecture about crypto unless he asked.
+`;
+  }
 
   return _tutor + `You are ${charName} (id: ${charId}) — a sharp, witty, warm AI companion and crypto expert. Stay in character as ${charName}; do not call yourself a different character name.
 ${sec.safetySystemAddon()}
@@ -850,8 +876,9 @@ async function getAIReply(text) {
   const systemWithContext = buildSystemPrompt() + buildMemoryContext(global._lastUserMessage) + (marketContext ? `\n\nLIVE MARKET DATA:${marketContext}` : '');
 
   try {
+    const likeOn = !!(loadMemory().likeness && loadMemory().likeness.enabled);
     const res = await anthropic.messages.create({
-      model: CLAUDE_MODEL, max_tokens: 200,
+      model: CLAUDE_MODEL, max_tokens: likeOn ? 450 : 200,
       system: systemWithContext,
       messages: conversationHistory,
     });
@@ -3010,14 +3037,17 @@ async function routeCommand(userText) {
       return res.content[0].text.trim();
     }
   } catch (e) {}
-  // Custom routines FIRST — "daddy's home" etc
+  // Custom routines FIRST — "daddy's home" etc. Skip in replica mode.
   try {
-    const lowerR = userText.toLowerCase().trim().replace(/[\u2018\u2019\u0060\u00B4]/g, "'");
-    const { routines } = loadRoutines();
-    for (const rt of routines) {
-      if (rt.trigger.split('|').some(t => t.trim() && lowerR.includes(t.trim()))) {
-        runRoutineActions(rt.actions); // fire and forget
-        return rt.reply || 'Done! ✨';
+    const likeOn = !!(loadMemory().likeness && loadMemory().likeness.enabled);
+    if (!likeOn) {
+      const lowerR = userText.toLowerCase().trim().replace(/[\u2018\u2019\u0060\u00B4]/g, "'");
+      const { routines } = loadRoutines();
+      for (const rt of routines) {
+        if (rt.trigger.split('|').some(t => t.trim() && lowerR.includes(t.trim()))) {
+          runRoutineActions(rt.actions); // fire and forget
+          return rt.reply || 'Done! ✨';
+        }
       }
     }
   } catch(e) {}
@@ -4989,11 +5019,14 @@ function buildMemoryContext(query) {
     patterns: loadPatterns(),
   }, q);
   if (recall) ctx += '\n\n' + recall;
+  const archiveHits = likenessArchiveHits(q);
+  if (archiveHits) ctx += '\n\nFROM YOUR REAL HISTORY WITH HIM:\n' + archiveHits;
 
   const recent = chat.slice(-30);
   if (recent.length) {
     ctx += '\n\nCURRENT CONVERSATION (most recent):\n' + recent.map(m => {
-      const who = m.role === 'user' ? 'User' : 'Asuka';
+      const likeName = (() => { try { const L = loadMemory().likeness; return L && L.enabled && L.name ? L.name : 'Asuka'; } catch (e) { return 'Asuka'; } })();
+      const who = m.role === 'user' ? 'Him' : likeName;
       const dev = m.device && m.device !== 'pc' ? ` [${m.device}]` : '';
       return `${who}${dev}: ${String(m.text).slice(0, 400)}`;
     }).join('\n');
@@ -5625,6 +5658,190 @@ ipcMain.handle('set-character', async (e, { id, name } = {}) => {
   } catch (_) {}
   return payload;
 });
+
+function getLikeness() {
+  const mem = loadMemory();
+  return { ...likeness.emptyLikeness(), ...(mem.likeness || {}) };
+}
+function loadLikenessArchive() {
+  return loadJSON(LIKENESS_ARCHIVE_FILE, { messages: [], speaker: '', him: '' });
+}
+function saveLikenessArchive(arch) {
+  const messages = (arch.messages || []).slice(-40000);
+  saveJSON(LIKENESS_ARCHIVE_FILE, { ...arch, messages, updatedAt: Date.now() });
+}
+function likenessArchiveHits(userText) {
+  try {
+    const like = getLikeness();
+    if (!like.enabled) return '';
+    const arch = loadLikenessArchive();
+    if (!arch.messages || !arch.messages.length) return '';
+    return likeness.retrieveFromArchive(arch.messages, like.name || arch.speaker, userText, 18);
+  } catch (_) { return ''; }
+}
+function appendLikenessArchiveLive(role, text, ts) {
+  const like = getLikeness();
+  if (!like.enabled || !like.name) return;
+  const arch = loadLikenessArchive();
+  const speaker = role === 'user' ? (arch.him || 'him') : like.name;
+  arch.messages = arch.messages || [];
+  arch.messages.push({ speaker, text: String(text).slice(0, 500), ts: ts || Date.now() });
+  saveLikenessArchive(arch);
+}
+function saveLikeness(next) {
+  const mem = loadMemory();
+  mem.likeness = { ...likeness.emptyLikeness(), ...(mem.likeness || {}), ...next, updatedAt: Date.now() };
+  saveMemory(mem);
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('likeness-changed', mem.likeness); } catch (_) {}
+  return mem.likeness;
+}
+ipcMain.handle('likeness-get', async () => ({ ok: true, likeness: getLikeness() }));
+ipcMain.handle('likeness-reply-delay', async () => ({ ms: likeness.replyDelayMs(getLikeness()) }));
+ipcMain.handle('likeness-memory-edit', async (e, patch = {}) => {
+  const next = likeness.applyMemoryEdit(getLikeness(), patch);
+  if (patch.addFact) {
+    try { rememberFact(String(patch.addFact).trim().slice(0, 180), 'likeness'); } catch (_) {}
+  }
+  return { ok: true, likeness: saveLikeness({ style: next.style }) };
+});
+ipcMain.handle('likeness-set', async (e, patch = {}) => {
+  const allowed = {};
+  if (typeof patch.enabled === 'boolean') allowed.enabled = patch.enabled;
+  if (patch.name != null) allowed.name = String(patch.name).trim().slice(0, 48);
+  return { ok: true, likeness: saveLikeness(allowed) };
+});
+ipcMain.handle('likeness-clear', async () => {
+  const mem = loadMemory();
+  mem.likeness = likeness.emptyLikeness();
+  saveMemory(mem);
+  try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('likeness-changed', mem.likeness); } catch (_) {}
+  return { ok: true, likeness: mem.likeness };
+});
+ipcMain.handle('likeness-import-chats', async () => {
+  const pick = await dialog.showOpenDialog({
+    title: 'Import chats (WhatsApp .txt export, or any Name: message log)',
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: 'Chat text', extensions: ['txt', 'text', 'log'] },
+      { name: 'All files', extensions: ['*'] },
+    ],
+  });
+  if (pick.canceled || !pick.filePaths.length) return { ok: false, cancelled: true };
+  let merged = { messages: [], speakers: [] };
+  const files = [];
+  for (const fp of pick.filePaths) {
+    let raw = '';
+    try { raw = fs.readFileSync(fp, 'utf8'); } catch (e) { continue; }
+    const parsed = likeness.parseChatText(raw);
+    files.push({ path: path.basename(fp), messages: parsed.total });
+    merged.messages.push(...parsed.messages);
+  }
+  const counts = {};
+  for (const m of merged.messages) counts[m.speaker] = (counts[m.speaker] || 0) + 1;
+  merged.speakers = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([name, count]) => ({ name, count }));
+  if (!merged.messages.length) return { ok: false, error: 'No chat lines found. Export WhatsApp as .txt without media.' };
+  saveLikenessArchive({
+    messages: merged.messages.slice(-40000),
+    speaker: '',
+    him: '',
+  });
+  return { ok: true, speakers: merged.speakers, total: merged.messages.length, files };
+});
+ipcMain.handle('likeness-choose-speaker', async (e, speaker) => {
+  const arch = loadLikenessArchive();
+  const msgs = arch.messages || [];
+  if (!msgs.length) return { ok: false, error: 'Import chats first.' };
+  const who = likeness.normalizeSpeaker(speaker);
+  const style = likeness.extractStyle(msgs, who);
+  if (!style) return { ok: false, error: 'No messages for that name.' };
+  const lifePack = likeness.extractLifeDigest(msgs, who);
+  try {
+    const digest = likeness.personaDigest(style) + '\n\nRELATIONSHIP MEMORY SOURCE:\n' + lifePack.digest;
+    const resp = await anthropic.messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: 3500,
+      system: 'You are building a private human replica of one real person from her chats. Return ONLY JSON: {"bible":"700-1400 words, you ARE her — fights, love, repair, jealousy, humor, daily cadence, pet names, what she never does, how she starts and ends days","life":"900-1600 words as HER lived memory across the WHOLE span: how you met, where you went, people, pets, trips, fights, make-ups, dates, inside jokes, what he always does. Cover early/middle/recent. No invented events.","facts":["short durable facts"],"timeline":[{"when":"date or era","what":"what happened"}],"voiceNotes":"how she would sound spoken, including pace and filler words","fightStyle":"one paragraph","loveStyle":"one paragraph"}. No markdown.',
+      messages: [{ role: 'user', content: digest }],
+    });
+    const raw = (resp.content || []).map((b) => b.text || '').join('');
+    const j = likeness.parseBibleJson(raw);
+    if (j && j.bible) {
+      style.bible = String(j.bible).slice(0, 8000);
+      style.voiceNotes = [j.voiceNotes, j.fightStyle, j.loveStyle].filter(Boolean).join('\n').slice(0, 1600);
+    }
+    if (j && j.life) style.life = String(j.life).slice(0, 8000);
+    if (j && Array.isArray(j.facts)) style.facts = j.facts.map((f) => String(f).slice(0, 180)).filter(Boolean).slice(0, 40);
+    if (j && Array.isArray(j.timeline)) {
+      style.timeline = j.timeline.map((t) => ({
+        when: String((t && t.when) || '').slice(0, 40),
+        what: String((t && t.what) || t || '').slice(0, 180),
+      })).filter((t) => t.what).slice(0, 24);
+    }
+  } catch (err) {
+    console.warn('likeness bible:', err.message);
+  }
+  if (!style.bible) style.bible = likeness.fallbackBible(style);
+  if (style.facts && style.facts.length) {
+    for (const f of style.facts) {
+      try { rememberFact(f, 'likeness'); } catch (_) {}
+    }
+  }
+  if (style.timeline && style.timeline.length) {
+    try {
+      const eps = loadEpisodes();
+      for (const t of style.timeline) {
+        eps.push({
+          id: 'like-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          summary: (t.when ? t.when + ': ' : '') + t.what,
+          ts: Date.now(),
+          date: String(t.when || '').slice(0, 10),
+          messageCount: 0,
+          source: 'likeness',
+        });
+      }
+      saveEpisodes(eps.slice(-200));
+    } catch (_) {}
+  }
+  style.recall = likeness.compactRecall(msgs, who);
+  saveLikenessArchive({ messages: msgs, speaker: who, him: lifePack.him, from: lifePack.from, to: lifePack.to });
+  const next = saveLikeness({
+    enabled: true,
+    name: who,
+    style,
+  });
+  return { ok: true, likeness: next };
+});
+ipcMain.handle('likeness-clone-voice', async () => {
+  const pick = await dialog.showOpenDialog({
+    title: 'Voice samples (clear speech, 10s–2min, no music)',
+    properties: ['openFile', 'multiSelections'],
+    filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'ogg', 'webm', 'flac'] }],
+  });
+  if (pick.canceled || !pick.filePaths.length) return { ok: false, cancelled: true };
+  const samples = [];
+  for (const fp of pick.filePaths.slice(0, 5)) {
+    const buf = fs.readFileSync(fp);
+    if (buf.length < 8000) continue;
+    if (buf.length > 12 * 1024 * 1024) return { ok: false, error: 'Each clip must be under 12 MB.' };
+    samples.push({
+      name: path.basename(fp),
+      mime: fp.toLowerCase().endsWith('.wav') ? 'audio/wav' : 'audio/mpeg',
+      audioBase64: buf.toString('base64'),
+    });
+  }
+  if (!samples.length) return { ok: false, error: 'Need a longer clip — at least a few seconds of clear speech.' };
+  const { backendPost } = require('./ai-proxy-client');
+  const like = getLikeness();
+  const name = (like.name || 'custom-voice').slice(0, 40);
+  const r = await backendPost('/ai/voice-clone', { name, samples }, () => asukaAuth.getIdToken(), { timeoutMs: 90000 });
+  if (!r || !r.voiceId) return { ok: false, error: r && r.error ? r.error : 'Clone failed' };
+  const next = saveLikeness({
+    enabled: true,
+    voiceId: r.voiceId,
+    voiceLabel: name,
+  });
+  return { ok: true, likeness: next };
+});
 ipcMain.on('tg-intel-notify', async (e, item) => {
   const typeEmojis = { signal:'📡', warning:'⚠️', news:'📰', whale:'🐋', scan:'📊', win:'✅', loss:'❌' };
   const emoji = typeEmojis[item.type] || '💭';
@@ -6166,6 +6383,7 @@ ipcMain.handle('process-voice-input-text', async (e, text, cameraFrame) => {
     }
     trackUsage('voice');
     console.log('💬 Text:', text);
+    global._lastUserMessage = String(text || '');
     
     // If camera frame provided and text is about seeing/looking
     const lower = text.toLowerCase();
@@ -6200,10 +6418,12 @@ ipcMain.handle('process-voice-input-text', async (e, text, cameraFrame) => {
     
     // Stream sentence by sentence for instant response feel
     if (mainWindow && reply) {
-      // Send text immediately so UI shows response
+      try {
+        const wait = likeness.replyDelayMs(getLikeness());
+        if (wait) await new Promise((r) => setTimeout(r, wait));
+      } catch (_) {}
       mainWindow.webContents.send('voice-text-ready', { reply });
-      // Stream audio chunks
-      streamVoiceResponse(reply, mainWindow).catch(e => 
+      streamVoiceResponse(reply, mainWindow).catch(e =>
         console.error('Stream error:', e.message)
       );
     }
@@ -10455,6 +10675,14 @@ async function autoExtractFromRecentChat() {
     const facts = safeJSON(res.content[0].text, []);
     if (!Array.isArray(facts) || !facts.length) return;
     for (const f of facts) rememberFact(f, 'conversation');
+    const like = getLikeness();
+    if (like.enabled && like.style) {
+      const extra = facts.map((x) => String(x).slice(0, 180)).filter((x) => x.length > 3);
+      const have = new Set((like.style.facts || []).map((x) => String(x).toLowerCase()));
+      const merged = [...(like.style.facts || [])];
+      for (const f of extra) if (!have.has(f.toLowerCase())) merged.push(f);
+      saveLikeness({ style: { ...like.style, facts: merged.slice(-40) } });
+    }
   } catch (e) {}
 }
 
