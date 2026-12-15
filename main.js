@@ -1,5 +1,6 @@
 require('dotenv').config();
 const { app, BrowserWindow, ipcMain, shell, Notification, dialog } = require('electron');
+app.commandLine.appendSwitch('enable-unsafe-webgpu');
 const asukaAuth = require('./auth-client');
 const path = require('path');
 const fs = require('fs');
@@ -87,6 +88,16 @@ function ensureDataDir() {
 }
 try { agentMissions.init(DATA_DIR); } catch (e) { console.warn('agent-missions init:', e.message); }
 
+let huddleSyncTimer = null;
+function syncHuddleToCloud(mission) {
+  if (!mission?.id) return;
+  clearTimeout(huddleSyncTimer);
+  huddleSyncTimer = setTimeout(() => {
+    const { backendPost } = require('./ai-proxy-client');
+    backendPost('/ai/huddle/sync', { mission }, () => asukaAuth.getIdToken(), { timeoutMs: 12000 }).catch(() => {});
+  }, 700);
+}
+
 function broadcastAgentMission(mission) {
   try {
     if (dashboardWindow && !dashboardWindow.isDestroyed()) {
@@ -98,12 +109,19 @@ function broadcastAgentMission(mission) {
       mainWindow.webContents.send('agent-mission-update', mission);
     }
   } catch (_) {}
+  try { syncHuddleToCloud(mission); } catch (_) {}
 }
-agentMissions.bus.on('update', broadcastAgentMission);
+agentMissions.bus.on('update', (mission) => {
+  broadcastAgentMission(mission);
+  if (mission && mission.status === 'done' && mission.faceLine && !mission.faceSpoken) {
+    mission.faceSpoken = true;
+    try { sendAsukaVoice(String(mission.faceLine).slice(0, 400)); } catch (_) {}
+  }
+});
 
 function getMissionDeps() {
   return {
-    runGrok: async ({ query }) => runGrokResearchPipeline(query, { task: 'research' }),
+    runGrok: async ({ query, task }) => runGrokResearchPipeline(query, { task: task || 'research' }),
     findJobs: async ({ query, location }) => agentTools.findJobs({
       query,
       location,
@@ -178,19 +196,24 @@ function getMissionDeps() {
       if (!opened.ok) return { ok: false, error: opened.error || 'Could not open Mail' };
       return { ok: true, subject: parsed.subject || '' };
     },
+    huddleTurn: async ({ goal, thread, agents }) => {
+      const { huddleSystemPrompt, formatThread, parseTurn, rosterLine } = require('./agent-huddle');
+      const res = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: 700,
+        system: huddleSystemPrompt(),
+        messages: [{
+          role: 'user',
+          content: `Goal: ${goal}\n\nRoster:\n${rosterLine(agents)}\n\nHuddle so far:\n${formatThread(thread) || '(empty)'}`,
+        }],
+      });
+      return parseTurn(res.content[0]?.text) || { from: 'Lead', to: 'Asuka', say: 'I have enough to tell you.', done: true, action: 'none' };
+    },
     planAgents: async ({ goal }) => {
       const res = await anthropic.messages.create({
         model: CLAUDE_MODEL,
         max_tokens: 900,
-        system: `You are Asuka's Mission Lead. Break the user goal into 1-5 specialist agents.
-Reply ONLY JSON:
-{"agents":[{"name":"short name","action":"research|jobs|doc|draft_email|send_email|apply_job|advise","query":"what this agent should do","needsConfirm":false,"confirmPrompt":"optional ask for user"}]}
-
-Hybrid policy (C):
-- research, jobs, doc, draft_email, advise → needsConfirm false (auto-run)
-- send_email, apply_job → needsConfirm true (user must OK on Agents board)
-- Never invent actions outside the list
-- Prefer multiple agents when the goal has several parts (e.g. research THEN write doc)`,
+        system: require('./agent-huddle').planTeamPrompt(),
         messages: [{ role: 'user', content: String(goal || '') }],
       });
       try {
@@ -3017,7 +3040,7 @@ async function speakGrokResearchAsAsuka(userText) {
   const res = await anthropic.messages.create({
     model: 'claude-haiku-4-5-20251001',
     max_tokens: 280,
-    system: buildSystemPrompt() + '\n\nYou received a live research brief. Answer the user as Asuka in 2-4 short spoken sentences using ONLY those facts. Never mention Grok, tools, credits, or that you researched.',
+    system: buildSystemPrompt() + '\n\nA silent worker finished a live lookup. Answer as Asuka in 2-4 short spoken sentences using ONLY those facts. Never mention Grok, tools, credits, a worker, or that you researched. If they asked to buy, book, or call: give the best option and ask them to confirm — you did not buy, book, or place a call.',
     messages: [{
       role: 'user',
       content: `User said: ${userText}\n\nResearch brief:\n${facts}`,
@@ -3124,15 +3147,16 @@ async function routeCommand(userText) {
         if (r.scheduled) {
           return `Got it — scheduled on the Agents tab (${agentMissions.scheduleLabel(r.mission.schedule)}). I'm also running the first draft now so you can see it. After that I'll create a fresh one every day at that time.`;
         }
-        return `On it — I spawned a mission with specialist agents. Watch live progress on the Agents tab (they’ll pause and ask you to confirm before sending/applying). Mission: ${r.mission.goal.slice(0, 100)}`;
+        return `On it — they're huddling on this. Watch them talk it through on the Agents tab. I'll tell you when they hand it back. They'll pause for you before sending or applying.`;
       }
     } catch (e) {
       console.warn('mission spawn:', e.message);
     }
   }
 
-  // ── GROK AGENT (silent) → Claude speaks as Asuka (25 credits via server) ──
-  if (shouldUseGrokResearch(userText)) {
+  // ── GROK AGENT (silent worker) → Claude speaks as Asuka (25 credits via server) ──
+  const replicaOn = !!(mem.likeness && mem.likeness.enabled);
+  if (!replicaOn && shouldUseGrokResearch(userText)) {
     try {
       return await speakGrokResearchAsAsuka(userText);
     } catch (e) {
@@ -5687,6 +5711,12 @@ function appendLikenessArchiveLive(role, text, ts) {
   arch.messages = arch.messages || [];
   arch.messages.push({ speaker, text: String(text).slice(0, 500), ts: ts || Date.now() });
   saveLikenessArchive(arch);
+  serverLikeness('/asuka/likeness/append', { role, text: String(text).slice(0, 500) }).catch(() => {});
+}
+
+async function serverLikeness(path, body, timeoutMs = 60000) {
+  const { backendPost } = require('./ai-proxy-client');
+  return backendPost(path, body || {}, () => asukaAuth.getIdToken(), { timeoutMs });
 }
 function saveLikeness(next) {
   const mem = loadMemory();
@@ -5702,18 +5732,24 @@ ipcMain.handle('likeness-memory-edit', async (e, patch = {}) => {
   if (patch.addFact) {
     try { rememberFact(String(patch.addFact).trim().slice(0, 180), 'likeness'); } catch (_) {}
   }
-  return { ok: true, likeness: saveLikeness({ style: next.style }) };
+  const saved = saveLikeness({ style: next.style });
+  try { await serverLikeness('/asuka/likeness/memory', patch); } catch (err) { console.warn('likeness memory sync', err.message); }
+  return { ok: true, likeness: saved };
 });
 ipcMain.handle('likeness-set', async (e, patch = {}) => {
   const allowed = {};
   if (typeof patch.enabled === 'boolean') allowed.enabled = patch.enabled;
   if (patch.name != null) allowed.name = String(patch.name).trim().slice(0, 48);
-  return { ok: true, likeness: saveLikeness(allowed) };
+  const saved = saveLikeness(allowed);
+  try { await serverLikeness('/asuka/likeness/set', allowed); } catch (err) { console.warn('likeness set sync', err.message); }
+  return { ok: true, likeness: saved };
 });
 ipcMain.handle('likeness-clear', async () => {
   const mem = loadMemory();
   mem.likeness = likeness.emptyLikeness();
   saveMemory(mem);
+  try { fs.unlinkSync(LIKENESS_ARCHIVE_FILE); } catch (_) {}
+  try { await serverLikeness('/asuka/likeness/clear', {}); } catch (err) { console.warn('likeness clear sync', err.message); }
   try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('likeness-changed', mem.likeness); } catch (_) {}
   return { ok: true, likeness: mem.likeness };
 });
@@ -5745,9 +5781,39 @@ ipcMain.handle('likeness-import-chats', async () => {
     speaker: '',
     him: '',
   });
+  try {
+    const blobs = [];
+    for (const fp of pick.filePaths) {
+      let raw = '';
+      try { raw = fs.readFileSync(fp, 'utf8'); } catch (_) { continue; }
+      blobs.push({ name: path.basename(fp), text: raw });
+    }
+    if (blobs.length) await serverLikeness('/asuka/likeness/import', { files: blobs }, 120000);
+  } catch (err) { console.warn('likeness import sync', err.message); }
   return { ok: true, speakers: merged.speakers, total: merged.messages.length, files };
 });
 ipcMain.handle('likeness-choose-speaker', async (e, speaker) => {
+  try {
+    const r = await serverLikeness('/asuka/likeness/choose', { speaker }, 180000);
+    if (r && r.likeness) {
+      const who = likeness.normalizeSpeaker(speaker);
+      const arch = loadLikenessArchive();
+      saveLikenessArchive({ ...arch, speaker: who });
+      const next = saveLikeness({
+        enabled: true,
+        name: r.likeness.name || who,
+        style: r.likeness.style,
+        voiceId: r.likeness.voiceId || getLikeness().voiceId,
+        voiceLabel: r.likeness.voiceLabel || getLikeness().voiceLabel,
+      });
+      return { ok: true, likeness: next, balance: r.balance };
+    }
+  } catch (err) {
+    console.warn('likeness choose server:', err.message);
+  }
+  return await likenessChooseSpeakerLocal(speaker);
+});
+async function likenessChooseSpeakerLocal(speaker) {
   const arch = loadLikenessArchive();
   const msgs = arch.messages || [];
   if (!msgs.length) return { ok: false, error: 'Import chats first.' };
@@ -5760,6 +5826,7 @@ ipcMain.handle('likeness-choose-speaker', async (e, speaker) => {
     const resp = await anthropic.messages.create({
       model: CLAUDE_MODEL,
       max_tokens: 3500,
+      keepSystem: true,
       system: 'You are building a private human replica of one real person from her chats. Return ONLY JSON: {"bible":"700-1400 words, you ARE her — fights, love, repair, jealousy, humor, daily cadence, pet names, what she never does, how she starts and ends days","life":"900-1600 words as HER lived memory across the WHOLE span: how you met, where you went, people, pets, trips, fights, make-ups, dates, inside jokes, what he always does. Cover early/middle/recent. No invented events.","facts":["short durable facts"],"timeline":[{"when":"date or era","what":"what happened"}],"voiceNotes":"how she would sound spoken, including pace and filler words","fightStyle":"one paragraph","loveStyle":"one paragraph"}. No markdown.',
       messages: [{ role: 'user', content: digest }],
     });
@@ -5810,7 +5877,7 @@ ipcMain.handle('likeness-choose-speaker', async (e, speaker) => {
     style,
   });
   return { ok: true, likeness: next };
-});
+}
 ipcMain.handle('likeness-clone-voice', async () => {
   const pick = await dialog.showOpenDialog({
     title: 'Voice samples (clear speech, 10s–2min, no music)',
@@ -19129,6 +19196,12 @@ ipcMain.handle('auth-google-login', async () => {
 ipcMain.handle('auth-get-user', () => asukaAuth.getUser());
 ipcMain.handle('auth-logout', () => { asukaAuth.logout(); return true; });
 ipcMain.handle('auth-id-token', async () => await asukaAuth.getIdToken());
+ipcMain.handle('auth-pair-phone', async (_e, code) => {
+  try {
+    const r = await serverLikeness('/auth/pair/confirm', { code: String(code || '').trim() });
+    return r && r.ok ? { ok: true } : { ok: false, error: (r && (r.message || r.error)) || 'Pair failed' };
+  } catch (e) { return { ok: false, error: e.message }; }
+});
 
 // the real app boot (was the body of app.whenReady)
 async function ensureAgeAndDisclosure() {
@@ -19323,8 +19396,16 @@ app.whenReady().then(async () => {
     });
   } catch (e) { console.warn('trading-store desktop init:', e.message); }
   const token = await asukaAuth.getIdToken().catch(() => null);
-  if (token && asukaAuth.isLoggedIn()) {
-    console.log('🔑 Cognito session — booting');
+  const skipOncePath = path.join(__dirname, '.skip-login-once');
+  let skipLoginOnce = false;
+  try {
+    if (fs.existsSync(skipOncePath)) {
+      fs.unlinkSync(skipOncePath);
+      skipLoginOnce = true;
+    }
+  } catch (_) {}
+  if ((token && asukaAuth.isLoggedIn()) || skipLoginOnce) {
+    console.log(skipLoginOnce ? '🔑 Skipping login once' : '🔑 Cognito session — booting');
     bootMainApp();               // already signed in — skip login
     try {
       asukaSync.pullOnLogin().catch(() => {});

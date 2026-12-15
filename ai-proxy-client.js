@@ -74,6 +74,7 @@ function makeAnthropicShim({ getIdToken }) {
           messages: params.messages || [],
           max_tokens: params.max_tokens,
           action: 'chat',
+          keepSystem: !!params.keepSystem,
         }, getIdToken);
         // return in the SAME shape the SDK returns, so existing code (res.content[0].text) works
         return { content: resp.content || [], balance: resp.balance };

@@ -173,6 +173,27 @@
       font-family:monospace; pointer-events:none; z-index:1000;
     }
 
+    #huddle-live {
+      position:fixed; top:12px; left:10px; z-index:1000; width:220px;
+      background:rgba(255,255,255,0.55); border:0.5px solid rgba(255,255,255,0.6);
+      backdrop-filter:blur(40px) saturate(1.85); border-radius:16px; padding:10px 12px;
+      font-family:-apple-system,sans-serif; color:#141a2a; pointer-events:none;
+      box-shadow:inset 0 0.5px 0 rgba(255,255,255,0.65);
+    }
+    #huddle-live[hidden] { display:none !important; }
+    #huddle-live .hl-kicker { font-size:9px; font-weight:800; letter-spacing:1.2px; color:#6c5ce7; }
+    #huddle-live-goal { font-size:11px; font-weight:700; margin:4px 0 8px; line-height:1.3; }
+    .hl-row { display:flex; gap:8px; align-items:center; margin-bottom:5px; }
+    .hl-dot { width:7px; height:7px; border-radius:99px; background:#c8c8cc; flex-shrink:0; }
+    .hl-dot.live { background:#6c5ce7; animation:hlPulse 1s ease-in-out infinite; }
+    .hl-dot.done { background:#34c759; }
+    .hl-name { font-size:11px; font-weight:700; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .hl-st { font-size:9px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; color:#6c5ce7; }
+    #huddle-live-line { font-size:10px; color:#3a3a40; margin-top:6px; line-height:1.35; max-height:40px; overflow:hidden; }
+    @keyframes hlPulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+    html[data-theme="dark"] #huddle-live { background:rgba(40,40,44,0.62); color:#f5f5f7; border-color:rgba(255,255,255,0.14); }
+    html[data-theme="dark"] #huddle-live-line { color:#a1a1a6; }
+
     #drop-overlay {
       position:fixed; inset:0;
       background:rgba(0,113,227,0.06); border:1.5px dashed rgba(0,113,227,0.35);
@@ -245,6 +266,12 @@
   <div id="drop-overlay">Drop image or PDF 👁</div>
   <div id="status">Connecting...</div>
   <div id="gemini-indicator">● GEMINI LIVE</div>
+  <div id="huddle-live" hidden>
+    <div class="hl-kicker">TEAM WORKING</div>
+    <div id="huddle-live-goal"></div>
+    <div id="huddle-live-workers"></div>
+    <div id="huddle-live-line"></div>
+  </div>
 
   <div id="chrome-dock">
     <div id="history-btn"  class="btn" title="Chat history"></div>
@@ -303,7 +330,7 @@
       <div class="rp-layer" id="rp-layer-voice">Voice<span>upload clips</span></div>
       <div class="rp-layer" id="rp-layer-mind">Mind<span>import her chats</span></div>
       <div class="rp-layer" id="rp-layer-memory">Memory<span>how you met, trips</span></div>
-      <div class="rp-layer" id="rp-layer-face">Face<span>Live2D stays Asuka</span></div>
+      <div class="rp-layer" id="rp-layer-face">Face<span>not cloned — Live2D stays Asuka</span></div>
     </div>
     <div class="rp-row">
       <button type="button" class="rp-act" id="rp-voice">Upload voice</button>
@@ -320,6 +347,10 @@
       <div class="rp-row" style="margin-top:6px;">
         <input class="rp-input" id="rp-fact-in" placeholder="Add a memory (how you met, a trip…)" maxlength="180">
       </div>
+    </div>
+    <div class="rp-row" style="margin-top:8px;">
+      <input class="rp-input" id="rp-pair-code" placeholder="Phone code (link Expo Go)" maxlength="8">
+      <button type="button" class="rp-act ghost" id="rp-pair">Link phone</button>
     </div>
     <button type="button" class="rp-clear" id="rp-clear">Clear replica</button>
   </div>
@@ -621,6 +652,34 @@
       await loadModel(ch)
     })()
 
+    ipcRenderer.on('agent-mission-update', (_e, m) => {
+      const box = document.getElementById('huddle-live')
+      if (!box) return
+      const live = m && ['running', 'queued', 'planning', 'awaiting_confirm'].includes(m.status)
+      if (!m || (!live && m.status !== 'done')) { box.hidden = true; return }
+      box.hidden = false
+      const goalEl = document.getElementById('huddle-live-goal')
+      const workersEl = document.getElementById('huddle-live-workers')
+      const lineEl = document.getElementById('huddle-live-line')
+      if (goalEl) goalEl.textContent = m.goal || ''
+      const agents = m.agents || []
+      if (workersEl) {
+        workersEl.innerHTML = agents.map((a) => {
+          const st = a.status || 'queued'
+          const cls = st === 'running' ? 'live' : st === 'done' ? 'done' : ''
+          const label = st === 'running' ? 'searching' : st === 'queued' ? 'waiting' : st === 'done' ? 'done' : st
+          const name = String(a.name || '').replace(/</g, '')
+          return `<div class="hl-row"><div class="hl-dot ${cls}"></div><div class="hl-name">${name}</div><div class="hl-st">${label}</div></div>`
+        }).join('')
+      }
+      const last = (m.thread && m.thread.length) ? m.thread[m.thread.length - 1] : null
+      if (lineEl) {
+        lineEl.textContent = m.status === 'done'
+          ? (m.faceLine || 'Pack ready')
+          : last ? `${last.from} → ${last.to}: ${String(last.text || '').slice(0, 90)}` : 'Sitting the team…'
+      }
+      if (m.status === 'done') setTimeout(() => { if (box) box.hidden = true }, 10000)
+    })
     ipcRenderer.on('appearance-changed', (_e, payload) => {
       const m = payload?.mode === 'dark' ? 'dark' : 'light'
       document.documentElement.setAttribute('data-theme', m)
@@ -1013,6 +1072,10 @@
 
     function startHTTPPipeline() {
       if (activePipeline !== 'http') return
+      if (window._likenessOn) {
+        setStatus('Hold the mic to talk')
+        return
+      }
       setStatus('Listening...')
       startHTTPRecording()
     }
@@ -1031,7 +1094,7 @@
           httpRecording = false
           const blob = new Blob(httpChunks, { type: 'audio/webm' })
           if (blob.size < 3000 || isMicMuted || isProcessing || activePipeline !== 'http') {
-            if (!isMicMuted && !isProcessing && activePipeline === 'http') setTimeout(startHTTPRecording, 400)
+            if (!window._likenessOn && !isMicMuted && !isProcessing && activePipeline === 'http') setTimeout(startHTTPRecording, 400)
             return
           }
           isProcessing = true; setStatus('Thinking...')
@@ -1046,8 +1109,8 @@
             }
           } catch(e) { setStatus('Error: ' + e.message) }
           isProcessing = false
-          setStatus('Listening...')
-          if (activePipeline === 'http' && !isMicMuted) setTimeout(startHTTPRecording, 600)
+          setStatus(window._likenessOn ? 'Hold the mic to talk' : 'Listening...')
+          if (!window._likenessOn && activePipeline === 'http' && !isMicMuted) setTimeout(startHTTPRecording, 600)
         }
 
         // VAD
@@ -1069,7 +1132,7 @@
           const threshold = noiseFloor + 3
           if (botIsSpeaking && vol > threshold + 6) stopCurrentAudio()
           if (vol > threshold) { speechDetected = true; silenceStart = null; setStatus('🎤 Hearing you...') }
-          else if (speechDetected) {
+          else if (speechDetected && !window._likenessOn) {
             if (!silenceStart) silenceStart = Date.now()
             if (Date.now() - silenceStart > 500) {
               httpRecording = false
@@ -1082,16 +1145,16 @@
         }
         check()
         setTimeout(() => {
-          if (httpRecording) {
+          if (httpRecording && !window._pttHeld) {
             httpRecording = false
             try { ctx.close() } catch(e) {}
             if (httpMediaRecorder?.state !== 'inactive') httpMediaRecorder.stop()
           }
-        }, 10000)
+        }, window._likenessOn ? 30000 : 10000)
       } catch(e) {
         httpRecording = false
         setStatus('Mic error: ' + e.message)
-        setTimeout(startHTTPRecording, 2000)
+        if (!window._likenessOn) setTimeout(startHTTPRecording, 2000)
       }
     }
 
@@ -1150,7 +1213,7 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
 - Just give the answer directly and stop`}`
           const setup = {
             setup: {
-              model: 'models/gemini-3.1-flash-live-preview',
+              model: 'models/gemini-2.0-flash-live-001',
               generationConfig: {
                 responseModalities: ['audio'],
                 speechConfig: {
@@ -1858,8 +1921,12 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
           else if (r?.error === 'no_permission') result = 'No Full Disk Access. Tell them: System Settings → Privacy & Security → Full Disk Access → enable the app, restart me — '
           else result = 'Could not read messages: ' + (r?.error || 'unknown')
         } else if (fc.name === 'send_message') {
+          if (window._likenessOn) {
+            result = 'Replica is on — do not send iMessage as her. Turn clone off for butler send.'
+          } else {
           const r = await ipcRenderer.invoke('imessage-send', { to: fc.args.to, text: fc.args.text }).catch(()=>null)
           result = r?.ok ? 'Sent! One short warm confirmation.' : (r?.cancelled || r?.error === 'cancelled' ? 'They cancelled the send. Acknowledge briefly.' : 'Send failed: ' + (r?.error || 'unknown') + '. Check the number/handle exists in Messages.')
+          }
         } else if (fc.name === 'check_notifications') {
           const r = await ipcRenderer.invoke('notifications-recent', { limit: fc.args.limit || 15 }).catch(()=>null)
           if (r?.notifications) result = 'Recent notifications: ' + r.notifications.map(n => `${n.app} (${n.when}): ${n.snippets.join(' / ').slice(0,100)}`).join(' | ') + '. Give them the highlights.'
@@ -1882,8 +1949,12 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
           else if (r?.error === 'not_connected' || r?.error === 'scan_qr') { ipcRenderer.invoke('whatsapp-start').catch(()=>{}); result = 'WhatsApp is not linked yet. You just started the link — tell them a QR code will pop up in the chat panel shortly, scan it with the phone (WhatsApp app, Linked Devices).' }
           else result = 'WhatsApp error: ' + (r?.error || 'unknown')
         } else if (fc.name === 'send_whatsapp') {
+          if (window._likenessOn) {
+            result = 'Replica is on — do not send WhatsApp as her. Tell them to turn clone off if they want butler send.'
+          } else {
           const r = await ipcRenderer.invoke('whatsapp-send', { to: fc.args.to, text: fc.args.text }).catch(()=>null)
           result = r?.ok ? `Sent to ${r.chat}! One short warm confirmation.` : (r?.cancelled || r?.error === 'cancelled' ? 'They cancelled the send. Acknowledge briefly.' : (r?.error === 'not_connected' ? 'WhatsApp not linked yet — tell them to say check my whatsapp first to link it.' : 'Send failed: ' + (r?.error || 'unknown')))
+          }
         } else if (fc.name === 'revise_last_work') {
           const rv = await ipcRenderer.invoke('revise-work', { instruction: fc.args.instruction, hint: fc.args.which || null }).catch(()=>null)
           if (rv?.ok) {
@@ -2942,12 +3013,29 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
     })
 
     micMuteBtn.addEventListener('click', () => {
+      if (window._likenessOn) return
       isMicMuted = !isMicMuted
       dockIcon(micMuteBtn, isMicMuted ? 'micOff' : 'mic')
       isMicMuted ? micMuteBtn.classList.add('muted') : micMuteBtn.classList.remove('muted')
       if (isMicMuted) stopMicStreaming()
       else startMicStreaming()
     })
+    micMuteBtn.addEventListener('pointerdown', (e) => {
+      if (!window._likenessOn) return
+      e.preventDefault()
+      window._pttHeld = true
+      isMicMuted = false
+      setStatus('Listening… hold')
+      startHTTPRecording()
+    })
+    const endPtt = () => {
+      if (!window._likenessOn || !window._pttHeld) return
+      window._pttHeld = false
+      try { if (httpMediaRecorder && httpRecording) httpMediaRecorder.stop() } catch (_) {}
+    }
+    micMuteBtn.addEventListener('pointerup', endPtt)
+    micMuteBtn.addEventListener('pointerleave', endPtt)
+    micMuteBtn.addEventListener('pointercancel', endPtt)
 
     dashBtn.addEventListener('click', () => {
       try { document.body.style.visibility = 'hidden'; } catch (_) {}
@@ -2987,7 +3075,7 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
       setLayer('rp-layer-voice', !!L.voiceId, L.voiceId ? 'clone ready' : 'upload clips')
       setLayer('rp-layer-mind', !!(L.style && L.style.messageCount), L.style && L.style.messageCount ? L.style.messageCount + ' texts' : 'import her chats')
       setLayer('rp-layer-memory', !!(L.style && (L.style.life || (L.style.facts && L.style.facts.length))), L.style && L.style.life ? 'life memory on' : 'pick her name')
-      setLayer('rp-layer-face', false, 'needs photos later')
+      setLayer('rp-layer-face', false, 'not cloned')
       if (L.voiceId) bits.push('Voice clone ready')
       else bits.push('No custom voice yet')
       if (L.style && L.style.messageCount) {
@@ -3095,20 +3183,30 @@ ${window._likenessOn ? `REPLICA VOICE RULES:
       if (r?.ok) renderReplicaPanel(r.likeness)
     })
 
+    document.getElementById('rp-pair')?.addEventListener('click', async () => {
+      const code = (document.getElementById('rp-pair-code')?.value || '').trim()
+      if (code.length < 4) { rpStatus('Type the 6-letter code from the phone'); return }
+      rpStatus('Linking phone…')
+      const r = await ipcRenderer.invoke('auth-pair-phone', code).catch((e) => ({ ok: false, error: e.message }))
+      if (r?.ok) rpStatus('Phone linked. Same account as this Mac.')
+      else rpStatus(r?.error || r?.message || 'Could not link that code')
+    })
+
     function applyLikenessPipeline(L) {
       const wasOn = !!window._likenessOn
       window._likenessOn = !!(L && L.enabled)
       window._likenessName = (L && L.name) || ''
       const bibleKey = (L && L.style) ? String(L.style.speaker || '') + ':' + String(L.style.messageCount || 0) : ''
-      const bibleChanged = !!bibleKey && bibleKey !== window._likenessBibleKey
       window._likenessBibleKey = bibleKey
       const rb = document.getElementById('replica-btn')
       if (rb) rb.classList.toggle('active', window._likenessOn)
       renderReplicaPanel(L)
-      if (geminiIndEl) geminiIndEl.textContent = window._likenessOn ? '● REPLICA LIVE' : '● GEMINI LIVE'
-      // Live session costs a Gemini token — only reconnect when hearing path or her bible actually changes.
-      if (activePipeline !== 'gemini' || window._likenessOn !== wasOn || (window._likenessOn && bibleChanged && wasOn)) {
-        switchToPipeline('gemini')
+      if (window._likenessOn) {
+        if (geminiIndEl) geminiIndEl.textContent = '● HOLD TO TALK'
+        if (activePipeline !== 'http' || !wasOn) switchToPipeline('http')
+      } else {
+        if (geminiIndEl) geminiIndEl.textContent = '● GEMINI LIVE'
+        if (activePipeline !== 'gemini' || wasOn) switchToPipeline('gemini')
       }
     }
     ipcRenderer.on('likeness-changed', (_e, L) => applyLikenessPipeline(L))

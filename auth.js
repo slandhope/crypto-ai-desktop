@@ -14,6 +14,7 @@
 // ═══════════════════════════════════════════════════════════════════
 const { CognitoJwtVerifier } = require('aws-jwt-verify');
 const { OAuth2Client } = require('google-auth-library');
+const { verifySession } = require('./auth-session');
 
 const POOL_ID   = process.env.COGNITO_USER_POOL_ID || '';
 // accept one or more client IDs (comma-separated) — desktop + web + mobile
@@ -72,6 +73,8 @@ function federatedVerifiedEmail(payload) {
 
 // try verifying a token as Cognito first, then Google
 async function verifyAnyToken(token) {
+  const sess = verifySession(token);
+  if (sess) return sess;
   // 1. Cognito (desktop / web)
   if (verifier) {
     try {

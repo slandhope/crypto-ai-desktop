@@ -604,6 +604,18 @@
   }
   .trust-dot:hover { transform: scale(1.3); }
 
+  .jelly-slider {
+    width: 176px;
+    height: 176px;
+    flex: none;
+    display: block;
+    cursor: grab;
+    touch-action: none;
+    border-radius: 16px;
+    background: #e7e7e7;
+  }
+  .jelly-slider:active { cursor: grabbing; }
+
   .signal-item {
     padding: 12px;
     background: var(--bg3);
@@ -1179,6 +1191,7 @@
     animation: pulse 2s infinite;
   }
   @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.5;transform:scale(0.8)} }
+  @keyframes huddlePulse { 0%,100%{opacity:1} 50%{opacity:.3} }
 
   #session-badge {
     padding: 3px 10px;
@@ -2579,10 +2592,20 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         </div>
 
         <div style="margin-bottom:10px;">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:4px;">Confidence Threshold</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <div style="font-size:11px;color:var(--text2);">Confidence Threshold</div>
+            <button type="button" class="tg-add-btn" id="edit-conf-threshold-btn" style="padding:3px 10px;font-size:11px;">Edit</button>
+          </div>
           <div style="display:flex;align-items:center;gap:10px;">
-            <div class="trust-dots" data-key="paperTradeThreshold" data-val="6" style="gap:5px;"></div>
+            <canvas class="jelly-slider" id="conf-jelly"></canvas>
             <div style="font-size:18px;font-weight:700;color:var(--accent);" id="conf-threshold-val">65%</div>
+          </div>
+          <div id="conf-threshold-edit" style="display:none;margin-top:6px;">
+            <div style="display:flex;gap:4px;align-items:center;">
+              <input class="tg-input" id="conf-threshold-input" type="number" min="1" max="100" placeholder="65" style="margin:0;width:80px;">
+              <span style="font-size:12px;color:var(--text2);">%</span>
+              <button type="button" class="tg-add-btn" id="save-conf-threshold-btn">Save</button>
+            </div>
           </div>
         </div>
 
@@ -2952,10 +2975,20 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         </div>
 
         <div style="margin-bottom:8px;">
-          <div style="font-size:11px;color:var(--text2);margin-bottom:4px;">Confidence Threshold</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+            <div style="font-size:11px;color:var(--text2);">Confidence Threshold</div>
+            <button type="button" class="tg-add-btn" id="edit-scalp-threshold-btn" style="padding:3px 10px;font-size:11px;">Edit</button>
+          </div>
           <div style="display:flex;align-items:center;gap:10px;">
-            <div class="trust-dots" data-key="scalpThreshold" data-val="5" style="gap:5px;"></div>
+            <canvas class="jelly-slider" id="scalp-jelly"></canvas>
             <div style="font-size:18px;font-weight:700;color:#fbbf24;" id="scalp-threshold-val">50%</div>
+          </div>
+          <div id="scalp-threshold-edit" style="display:none;margin-top:6px;">
+            <div style="display:flex;gap:4px;align-items:center;">
+              <input class="tg-input" id="scalp-threshold-input" type="number" min="1" max="100" placeholder="50" style="margin:0;width:80px;">
+              <span style="font-size:12px;color:var(--text2);">%</span>
+              <button type="button" class="tg-add-btn" id="save-scalp-threshold-btn">Save</button>
+            </div>
           </div>
         </div>
 
@@ -4179,6 +4212,14 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
         <div id="likeness-speaker-list" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
       </div>
       <div id="likeness-status" style="font-size:11px;color:var(--text2);line-height:1.45;"></div>
+      <div id="likeness-facts" style="margin-top:8px;"></div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <input class="tg-input" id="likeness-fact-in" placeholder="Add a memory (how you met…)" style="flex:1;margin:0;">
+      </div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <input class="tg-input" id="likeness-pair-code" placeholder="Phone code" style="flex:1;margin:0;">
+        <button type="button" class="tg-add-btn" id="likeness-pair-btn" style="padding:8px 12px;">Link phone</button>
+      </div>
       <button type="button" id="likeness-clear" style="margin-top:8px;padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:transparent;color:var(--text2);font-size:11px;cursor:pointer;">Clear likeness</button>
     </div>
 
@@ -4277,7 +4318,8 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
     <div style="margin-bottom:14px;">
       <div style="font-size:20px;font-weight:700;letter-spacing:-0.02em;">Agents</div>
       <div style="font-size:12px;color:var(--text2);margin-top:4px;line-height:1.45;">
-        Type a goal (or ask her by voice). She plans, spawns specialist agents, and updates you here.
+        Type a goal (or ask her by voice). She is the face — Lead sits 4–6 workers named for that job, they each take a slice, then she shares the pack.
+        Live workers show here and on her window / the phone.
         Research &amp; drafts run automatically — <b>send / apply always wait for your confirm</b>. She won’t submit apps or send mail alone.
       </div>
     </div>
@@ -4631,7 +4673,7 @@ input:focus,textarea:focus,select:focus { border-color:var(--accent) !important;
       if (window.__dashAppLoaded) return;
       if (document.querySelector('script[data-dash-app="1"]')) return;
       var s = document.createElement('script');
-      s.src = './dashboard-app.js?v=20261027-replica';
+      s.src = './dashboard-app.js?v=20261215-gpujelly4';
       s.setAttribute('data-dash-app', '1');
       s.onload = function() {
         window.__dashAppLoaded = true;

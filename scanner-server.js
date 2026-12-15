@@ -21,11 +21,16 @@ const https = require('https');                       // for voice proxy
 const credits = require('./credits');                // 🎟️ credit engine
 const { resolveChatRequest, anthropicChatParams } = require('./ai-chat-utils');
 const { authRequired, authOptional, userIdOf } = require('./auth');  // 🔑 real login
+const { startPair, confirmPair, pollPair } = require('./auth-session');
 const likeness = require('./likeness');
 const crypto = require('crypto');
 const scannerPrecision = require('./scanner-precision');
 const tradingAutopilot = require('./trading-autopilot');
-const { runGrokAgent, detectGrokTask } = require('./grok-agent');
+const { runGrokAgent, runGrokVisionCoach, detectGrokTask } = require('./grok-agent');
+const { runHuddle, huddleSystemPrompt, formatThread, parseTurn, postTalk, rosterLine, planTeamPrompt } = require('./agent-huddle');
+const { executeAgent } = require('./agent-missions');
+const grokCoachSessions = new Map(); // uid -> expiresAt (one chat spend covers a live set)
+const huddlesByUid = new Map(); // uid -> mission[]
 const { runPrecisionScan, runPrecisionIndependentScalp, runPrecisionScalpForCoin } = require('./scanner-precision-run');
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-4-6';
 /** Swarm / scalp agents — Sonnet for accuracy (override via SCANNER_AGENT_MODEL). */
@@ -3350,6 +3355,24 @@ api.get('/health', async (req, res) => {
   });
 });
 
+api.post('/auth/pair/start', (req, res) => {
+  const r = startPair();
+  res.json({ ok: true, code: r.code, poll: r.poll, ttlSec: 480 });
+});
+api.post('/auth/pair/poll', (req, res) => {
+  const r = pollPair((req.body && req.body.poll) || '');
+  if (!r.ok) return res.status(410).json(r);
+  res.json(r);
+});
+api.post('/auth/pair/confirm', authRequired, (req, res) => {
+  const r = confirmPair((req.body && req.body.code) || '', {
+    email: req.user.email,
+    name: req.user.name,
+  });
+  if (!r.ok) return res.status(400).json(r);
+  res.json({ ok: true });
+});
+
 // Phone Live2D viewer (same Huohuo model as the Mac waifu)
 api.use('/live2d/model', express.static(path.join(__dirname, 'assets', 'model')));
 api.get('/live2d/live2dcubismcore.min.js', (req, res) => {
@@ -3584,10 +3607,11 @@ async function handleAiChat(req, res) {
   try {
     let sys = system;
     let replica = null;
+    const keepSystem = !!body.keepSystem || body.action === 'bible';
     try {
       const state = await require('./db').getAsukaState(uid);
       const like = state && state.memory && state.memory.likeness;
-      if (like && like.enabled) {
+      if (like && like.enabled && !keepSystem) {
         const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
         const userText = typeof lastUser?.content === 'string' ? lastUser.content : '';
         let pool = (like.style && Array.isArray(like.style.recall) && like.style.recall) || [];
@@ -3735,7 +3759,6 @@ function publicLikeness(like) {
   if (st) {
     st.recallCount = Array.isArray(st.recall) ? st.recall.length : 0;
     st.corpusCount = Array.isArray(st.corpus) ? st.corpus.length : 0;
-    delete st.recall;
     delete st.corpus;
     delete st.pairs;
   }
@@ -3795,6 +3818,33 @@ api.post('/asuka/likeness/memory', authRequired, async (req, res) => {
     const { like } = await readUserLikeness(userIdOf(req));
     const next = await writeUserLikeness(userIdOf(req), likeness.applyMemoryEdit(like, req.body || {}));
     res.json({ ok: true, likeness: publicLikeness(next) });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+api.post('/asuka/likeness/append', authRequired, async (req, res) => {
+  try {
+    const uid = userIdOf(req);
+    const { like } = await readUserLikeness(uid);
+    if (!like.enabled || !like.name) return res.json({ ok: true, skipped: true });
+    const dbx = require('./db');
+    const arch = await dbx.getLikenessArchive(uid);
+    arch.messages = arch.messages || [];
+    const him = arch.him || 'him';
+    const userText = String((req.body && (req.body.userText || req.body.user)) || '').trim();
+    const reply = String((req.body && (req.body.reply || req.body.assistant)) || '').trim();
+    const line = String((req.body && req.body.text) || '').trim();
+    const role = req.body && req.body.role;
+    const ts = Date.now();
+    if (line && role) {
+      const speaker = role === 'user' ? him : like.name;
+      arch.messages.push({ speaker, text: line.slice(0, 500), ts });
+    }
+    if (userText) arch.messages.push({ speaker: him, text: userText.slice(0, 500), ts });
+    if (reply) arch.messages.push({ speaker: like.name, text: reply.slice(0, 500), ts: ts + 1 });
+    await dbx.saveLikenessArchive(uid, arch);
+    res.json({ ok: true, total: arch.messages.length });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -4124,8 +4174,24 @@ api.post('/ai/grok-agent', authRequired, async (req, res) => {
       task: task || detectGrokTask(query),
       context: context ? String(context).slice(0, 8000) : '',
     });
+    let spoken = '';
+    try {
+      const face = await anthropic.messages.create({
+        model: process.env.CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
+        max_tokens: 280,
+        system: `You are Asuka, the user's anime companion. A silent worker finished a live lookup. Speak 2-4 short sentences using ONLY the brief. Never mention Grok, tools, credits, or a worker. If they asked to buy, book, or call: give the best option and ask them to confirm — you did not buy, book, or place a call.`,
+        messages: [{
+          role: 'user',
+          content: `They said: ${String(query).trim()}\n\nWorker brief:\n${result.text}`,
+        }],
+      });
+      spoken = (face.content?.[0]?.text || '').trim();
+    } catch (e) {
+      console.warn('grok face wrap:', e.message);
+    }
     res.json({
       text: result.text,
+      spoken,
       citations: result.citations || [],
       model: result.model,
       balance: await credits.balance(uid),
@@ -4135,6 +4201,242 @@ api.post('/ai/grok-agent', authRequired, async (req, res) => {
     res.status(500).json({ error: 'grok_agent_failed', detail: e.message });
   }
 });
+
+// ── 🏋️ GROK LIVE COACH — vision form JSON (Asuka speaks it; Grok is silent research) ──
+api.post('/ai/grok-coach', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const { image, mediaType, prompt } = req.body || {};
+  if (!image || !String(prompt || '').trim()) return res.status(400).json({ error: 'no_frame' });
+
+  const now = Date.now();
+  const open = grokCoachSessions.get(uid) || 0;
+  let spent = { ok: true, charged: 0 };
+  if (open < now) {
+    spent = await credits.spend(uid, 'chat', 1);
+    if (!spent.ok) {
+      return res.status(402).json({
+        error: spent.reason,
+        message: spent.message,
+        balance: await credits.balance(uid),
+      });
+    }
+    grokCoachSessions.set(uid, now + 12 * 60 * 1000);
+  }
+
+  try {
+    const apiKey = await getSecret('XAI_API_KEY').catch(() => process.env.XAI_API_KEY);
+    if (!apiKey) {
+      await credits.refund(uid, spent.charged).catch(() => {});
+      grokCoachSessions.delete(uid);
+      return res.status(503).json({ error: 'grok_unavailable', detail: 'XAI_API_KEY not configured' });
+    }
+    const result = await runGrokVisionCoach({
+      apiKey,
+      prompt: String(prompt).slice(0, 4000),
+      imageBase64: String(image).slice(0, 3_500_000),
+      mediaType: mediaType || 'image/jpeg',
+    });
+    res.json({
+      text: result.text,
+      model: result.model,
+      engine: 'grok',
+      balance: await credits.balance(uid),
+    });
+  } catch (e) {
+    await credits.refund(uid, spent.charged).catch(() => {});
+    grokCoachSessions.delete(uid);
+    res.status(500).json({ error: 'grok_coach_failed', detail: e.message });
+  }
+});
+
+function huddlesOf(uid) {
+  return huddlesByUid.get(uid) || [];
+}
+function saveHuddle(uid, mission) {
+  const list = huddlesOf(uid).filter((m) => m.id !== mission.id);
+  list.unshift(mission);
+  huddlesByUid.set(uid, list.slice(0, 30));
+}
+function huddleSetStatus(mission, status, patch = {}) {
+  Object.assign(mission, patch, { status, updatedAt: Date.now() });
+}
+function huddlePushLog(mission, text, level = 'info') {
+  mission.logs = mission.logs || [];
+  mission.logs.push({ t: Date.now(), level, text: String(text).slice(0, 500) });
+  if (mission.logs.length > 50) mission.logs = mission.logs.slice(-50);
+  mission.updatedAt = Date.now();
+}
+async function huddleDepsFor(uid) {
+  return {
+    runGrok: async ({ query, task }) => {
+      const apiKey = await getSecret('XAI_API_KEY').catch(() => process.env.XAI_API_KEY);
+      if (!apiKey) throw new Error('grok_unavailable');
+      const r = await runGrokAgent({
+        apiKey,
+        query,
+        task: task || detectGrokTask(query),
+      });
+      return r.text;
+    },
+    planAgents: async ({ goal }) => {
+      const res = await anthropic.messages.create({
+        model: process.env.CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
+        max_tokens: 900,
+        system: planTeamPrompt(),
+        messages: [{ role: 'user', content: String(goal || '') }],
+      });
+      return parseTurn(res.content?.[0]?.text);
+    },
+    huddleTurn: async ({ goal, thread, agents }) => {
+      const face = await anthropic.messages.create({
+        model: process.env.CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
+        max_tokens: 700,
+        system: huddleSystemPrompt(),
+        messages: [{ role: 'user', content: `Goal: ${goal}\n\nRoster:\n${rosterLine(agents)}\n\nHuddle so far:\n${formatThread(thread) || '(empty)'}` }],
+      });
+      return parseTurn(face.content?.[0]?.text) || { from: 'Lead', to: 'Asuka', say: 'I have enough to tell you.', done: true, action: 'none' };
+    },
+    composeAndOpenDoc: async ({ request }) => {
+      const doc = await anthropic.messages.create({
+        model: process.env.CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
+        max_tokens: 900,
+        system: 'Write the huddle document as plain text. No persona. No Grok.',
+        messages: [{ role: 'user', content: String(request || '').slice(0, 4000) }],
+      });
+      const text = (doc.content?.[0]?.text || '').trim();
+      return { ok: true, title: 'Huddle draft', text };
+    },
+    draftEmailFromGoal: async ({ goal }) => {
+      const mail = await anthropic.messages.create({
+        model: process.env.CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
+        max_tokens: 500,
+        system: 'Draft an email. Return subject on line 1 then the body. Do not send.',
+        messages: [{ role: 'user', content: String(goal || '') }],
+      });
+      const raw = (mail.content?.[0]?.text || '').trim();
+      const [subject, ...rest] = raw.split('\n');
+      return { ok: true, subject: subject.replace(/^subject:\s*/i, ''), body: rest.join('\n').trim() };
+    },
+  };
+}
+
+// ── HUDDLE — bots talk to each other; Asuka is the face ──
+api.post('/ai/huddle', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const goal = String(req.body?.goal || req.body?.query || '').trim();
+  if (goal.length < 8) return res.status(400).json({ error: 'no_goal' });
+  const spent = await credits.spend(uid, 'agent', 1);
+  if (!spent.ok) {
+    return res.status(402).json({ error: spent.reason, message: spent.message, balance: await credits.balance(uid) });
+  }
+  const mission = {
+    id: 'm_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+    goal: goal.slice(0, 2000),
+    type: 'huddle',
+    status: 'queued',
+    source: 'phone',
+    uid,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    progress: 0,
+    agentName: 'Huddle',
+    agents: [],
+    pendingConfirm: null,
+    thread: [],
+    faceLine: null,
+    logs: [],
+  };
+  postTalk(mission, { from: 'Lead', to: 'room', text: `New job: ${mission.goal}` });
+  saveHuddle(uid, mission);
+  setImmediate(async () => {
+    try {
+      const deps = await huddleDepsFor(uid);
+      huddleSetStatus(mission, 'running', { progress: 8 });
+      saveHuddle(uid, mission);
+      await runHuddle(mission, deps, {
+        executeAgent,
+        setStatus: (m, st, patch) => { huddleSetStatus(m, st, patch); saveHuddle(uid, m); },
+        pushLog: (m, text, level) => { huddlePushLog(m, text, level); saveHuddle(uid, m); },
+        maxTurns: 14,
+      });
+      saveHuddle(uid, mission);
+    } catch (e) {
+      huddleSetStatus(mission, 'failed', { summary: e.message || String(e) });
+      saveHuddle(uid, mission);
+    }
+  });
+  res.json({
+    ok: true,
+    mission,
+    spoken: "On it — they're talking it through. I'll tell you when they hand it back.",
+    balance: await credits.balance(uid),
+  });
+});
+
+api.get('/ai/huddle', authRequired, (req, res) => {
+  res.json({ missions: huddlesOf(userIdOf(req)).slice(0, 20) });
+});
+
+/** Mac → phone live board. Snapshot only, no extra credits. */
+api.post('/ai/huddle/sync', authRequired, (req, res) => {
+  const uid = userIdOf(req);
+  const incoming = req.body?.mission;
+  if (!incoming || !incoming.id) return res.status(400).json({ error: 'no_mission' });
+  const prev = huddlesOf(uid).find((x) => x.id === incoming.id) || {};
+  const mission = {
+    ...prev,
+    ...incoming,
+    uid,
+    thread: Array.isArray(incoming.thread) ? incoming.thread.slice(-40) : (prev.thread || []),
+    agents: Array.isArray(incoming.agents) ? incoming.agents.slice(0, 8) : (prev.agents || []),
+    updatedAt: Date.now(),
+  };
+  saveHuddle(uid, mission);
+  res.json({ ok: true, mission });
+});
+
+api.get('/ai/huddle/:id', authRequired, (req, res) => {
+  const m = huddlesOf(userIdOf(req)).find((x) => x.id === req.params.id);
+  if (!m) return res.status(404).json({ error: 'not_found' });
+  res.json({ mission: m });
+});
+
+api.post('/ai/huddle/:id/confirm', authRequired, async (req, res) => {
+  const uid = userIdOf(req);
+  const m = huddlesOf(uid).find((x) => x.id === req.params.id);
+  if (!m) return res.status(404).json({ error: 'not_found' });
+  if (m.status !== 'awaiting_confirm') return res.json({ ok: true, mission: m });
+  const approved = !!req.body?.approved;
+  postTalk(m, {
+    from: 'Asuka',
+    to: 'Lead',
+    text: approved ? 'He said yes — keep going.' : 'He said skip that step.',
+  });
+  huddleSetStatus(m, 'running', { pendingConfirm: null, progress: Math.max(m.progress || 40, 50) });
+  saveHuddle(uid, m);
+  if (approved) {
+    setImmediate(async () => {
+      try {
+        const deps = await huddleDepsFor(uid);
+        await runHuddle(m, deps, {
+          executeAgent,
+          setStatus: (x, st, patch) => { huddleSetStatus(x, st, patch); saveHuddle(uid, x); },
+          pushLog: (x, text, level) => { huddlePushLog(x, text, level); saveHuddle(uid, x); },
+          maxTurns: 10,
+        });
+        saveHuddle(uid, m);
+      } catch (e) {
+        huddleSetStatus(m, 'failed', { summary: e.message || String(e) });
+        saveHuddle(uid, m);
+      }
+    });
+  } else {
+    huddleSetStatus(m, 'done', { progress: 100, faceLine: 'Okay, skipped. Tell me if you want a different angle.', summary: 'Skipped.' });
+    saveHuddle(uid, m);
+  }
+  res.json({ ok: true, mission: m });
+});
+
 // ── 🎤 TRANSCRIBE PROXY — metered STT (Deepgram primary, OpenAI fallback) ──
 // App sends { audioBase64 } → we transcribe with OUR keys, charge, return text.
 api.post('/ai/transcribe', authRequired, async (req, res) => {

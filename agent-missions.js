@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { postTalk, runHuddle, planTeamFromGoal } = require('./agent-huddle');
 
 const bus = new EventEmitter();
 bus.setMaxListeners(50);
@@ -69,6 +70,9 @@ function shouldSpawnMission(text = '') {
     /\b(draft|write|create|prepare)\b.{0,40}\b(email|doc|document|resume|cover letter|letter|report)\b/,
     /\b(send|apply|submit)\b.{0,40}\b(email|application|job|form)\b/,
     /\b(mission|agent|for me)\b/,
+    /\b(plan (a |the |our )?(trip|travel|vacation|holiday|itinerary))\b/,
+    /\b(trip to|flights? to|hotels? in|vacation to)\b/,
+    /\b(compare .{0,24}(prices?|flights?|hotels?))\b/,
   ];
   return patterns.some((re) => re.test(t));
 }
@@ -82,6 +86,8 @@ function classifyGoal(goal = '') {
     if (/\b(research|news|crypto|btc|market)\b/.test(g)) return 'research';
   }
   if (/\b(job|jobs|hiring|career|resume|cover letter|apply)\b/.test(g)) return 'jobs';
+  if (/\b(trip|travel|vacation|holiday|itinerary|flights?|hotels?|airbnb)\b/.test(g)) return 'travel';
+  if (/\b(buy|shop|cheapest|compare prices?|order me)\b/.test(g)) return 'shop';
   if (/\b(research|look up|search|ct\b|twitter|sentiment|news|what.?s happening|dig into)\b/.test(g)) return 'research';
   if (/\b(email|gmail|mail|inbox|reply to|send .{0,20}mail)\b/.test(g)) return 'email';
   if (/\b(doc|document|pdf|word|spreadsheet|excel|write|draft a|create a file|notes?|brief)\b/.test(g)) return 'doc';
@@ -152,47 +158,25 @@ function markScheduleFired(id, when = new Date()) {
 
 function agentLabel(action) {
   return ({
-    research: 'Research Agent',
-    jobs: 'Jobs Agent',
-    doc: 'Docs Agent',
-    email: 'Mail Agent',
-    draft_email: 'Mail Agent',
-    send_email: 'Mail Agent',
-    apply_job: 'Apply Agent',
-    advise: 'Advisor Agent',
-    general: 'General Agent',
-  })[action] || 'Specialist Agent';
+    research: 'Scout',
+    jobs: 'Jobs',
+    doc: 'Docs',
+    email: 'Mail',
+    draft_email: 'Mail',
+    send_email: 'Mail',
+    apply_job: 'Clerk',
+    advise: 'Lead',
+    general: 'Lead',
+  })[action] || 'Scout';
 }
 
 function defaultPlan(goal) {
   const type = classifyGoal(goal);
-  if (type === 'research') {
-    return [{ id: uid('a'), name: 'Research Agent', action: 'research', query: goal, needsConfirm: false, status: 'queued' }];
-  }
-  if (type === 'jobs') {
-    const wantsApply = /\b(apply|submit application)\b/i.test(goal);
-    const agents = [
-      { id: uid('a'), name: 'Jobs Agent', action: 'jobs', query: goal, needsConfirm: false, status: 'queued' },
-      { id: uid('a'), name: 'Docs Agent', action: 'doc', query: `Draft a tailored resume and cover letter for: ${goal}`, needsConfirm: false, status: 'queued' },
-    ];
-    if (wantsApply) {
-      agents.push({
-        id: uid('a'),
-        name: 'Apply Agent',
-        action: 'apply_job',
-        query: goal,
-        needsConfirm: true,
-        status: 'queued',
-        confirmPrompt: 'Ready to apply — confirm to open materials / next apply step (she will not auto-submit without you).',
-      });
-    }
-    return agents;
-  }
   if (type === 'email') {
     const wantsSend = /\b(send|submit)\b/i.test(goal);
     return [{
       id: uid('a'),
-      name: 'Mail Agent',
+      name: 'Mail',
       action: wantsSend ? 'send_email' : 'draft_email',
       query: goal,
       needsConfirm: wantsSend,
@@ -200,10 +184,19 @@ function defaultPlan(goal) {
       confirmPrompt: wantsSend ? 'Email draft ready — confirm to open Mail so you can send.' : undefined,
     }];
   }
-  if (type === 'doc') {
-    return [{ id: uid('a'), name: 'Docs Agent', action: 'doc', query: goal, needsConfirm: false, status: 'queued' }];
+  const agents = planTeamFromGoal(goal).map((a) => ({ id: uid('a'), ...a }));
+  if (type === 'jobs' && /\b(apply|submit application)\b/i.test(goal)) {
+    agents.push({
+      id: uid('a'),
+      name: 'Apply',
+      action: 'apply_job',
+      query: goal,
+      needsConfirm: true,
+      status: 'queued',
+      confirmPrompt: 'Ready to apply — confirm to open materials. She will not submit without you.',
+    });
   }
-  return [{ id: uid('a'), name: 'General Agent', action: 'advise', query: goal, needsConfirm: false, status: 'queued' }];
+  return agents;
 }
 
 function listMissions({ limit = 40 } = {}) {
@@ -246,6 +239,8 @@ function createMission({ goal, source = 'ui', autoStart = true, deps = null } = 
     agentName: schedule ? 'Scheduler + Research' : 'Mission Lead',
     agents: [],
     pendingConfirm: null,
+    thread: [],
+    faceLine: null,
     schedule: schedule || null,
     lastFiredDate: null,
     result: null,
@@ -286,10 +281,11 @@ async function runScheduledFire(id, deps, { reason = 'schedule' } = {}) {
     else pushLog(m, 'Running first draft now…');
 
     m.agents = [
-      { id: uid('a'), name: 'Research Agent', action: 'research', query: m.goal, status: 'running', needsConfirm: false },
-      { id: uid('a'), name: 'Docs Agent', action: 'doc', query: `Write a clear morning crypto briefing draft based on this research request: ${m.goal}`, status: 'queued', needsConfirm: false },
+      { id: uid('a'), name: 'Scout', action: 'research', query: m.goal, status: 'running', needsConfirm: false },
+      { id: uid('a'), name: 'Docs', action: 'doc', query: `Write a clear morning crypto briefing draft based on this research request: ${m.goal}`, status: 'queued', needsConfirm: false },
     ];
-    m.agentName = 'Research Agent · Docs Agent';
+    m.agentName = 'Scout · Docs';
+    postTalk(m, { from: 'Lead', to: 'Scout', text: `Need a morning brief. Goal: ${m.goal}` });
     setStatus(m, 'running', { progress: 15 });
 
     // Research
@@ -299,7 +295,8 @@ async function runScheduledFire(id, deps, { reason = 'schedule' } = {}) {
       brief = await deps.runGrok({ query: `Crypto + major related news briefing. Goal: ${m.goal}` });
       m.agents[0].status = 'done';
       m.agents[0].summary = String(brief).slice(0, 200);
-      pushLog(m, 'Research Agent finished.', 'ok');
+      postTalk(m, { from: 'Scout', to: 'Docs', text: String(brief).slice(0, 900), action: 'research' });
+      pushLog(m, 'Scout finished — handed notes to Docs.', 'ok');
     } catch (e) {
       m.agents[0].status = 'failed';
       m.agents[0].summary = e.message || String(e);
@@ -329,7 +326,8 @@ async function runScheduledFire(id, deps, { reason = 'schedule' } = {}) {
 
     m.agents[1].status = 'done';
     m.agents[1].summary = doc.path || 'Draft opened';
-    pushLog(m, `Docs Agent saved draft: ${doc.path || 'opened'}`, 'ok');
+    postTalk(m, { from: 'Docs', to: 'Asuka', text: `Draft ready${doc.path ? ': ' + doc.path : ''}.`, action: 'doc' });
+    pushLog(m, `Docs saved draft: ${doc.path || 'opened'}`, 'ok');
 
     // Stay scheduled for next day
     setStatus(m, 'scheduled', {
@@ -407,11 +405,17 @@ async function runMission(id, deps) {
         pushLog(m, 'Planner fallback: ' + (e.message || e), 'warn');
       }
       m.agents = normalizePlan(plan, m.goal);
-      m.agentName = m.agents.map((a) => a.name).filter(Boolean).slice(0, 3).join(' · ') || 'Mission Lead';
+      m.agentName = m.agents.map((a) => a.name).filter(Boolean).slice(0, 3).join(' · ') || 'Lead';
       setStatus(m, 'running', { progress: 15 });
-      pushLog(m, `Spawned ${m.agents.length} agent(s): ${m.agents.map((a) => a.name).join(', ')}`);
+      pushLog(m, `Huddle sat down: ${m.agents.map((a) => a.name).join(', ')}`);
+      postTalk(m, { from: 'Lead', to: 'room', text: `We're on it. Goal: ${m.goal}` });
     } else {
       setStatus(m, 'running', { progress: Math.max(m.progress || 15, 15) });
+    }
+
+    if (typeof deps.huddleTurn === 'function') {
+      await runHuddle(m, deps, { executeAgent, setStatus, pushLog, maxTurns: 14 });
+      return { ok: true, mission: m, awaitingConfirm: m.status === 'awaiting_confirm' };
     }
 
     const results = [];
@@ -486,7 +490,7 @@ async function runMission(id, deps) {
 function normalizePlan(plan, goal) {
   let agents = [];
   if (Array.isArray(plan?.agents) && plan.agents.length) {
-    agents = plan.agents.slice(0, 6).map((a) => ({
+    agents = plan.agents.slice(0, 8).map((a) => ({
       id: uid('a'),
       name: String(a.name || agentLabel(a.action)).slice(0, 40),
       action: String(a.action || 'advise'),
@@ -506,9 +510,12 @@ async function executeAgent(agent, deps, mission) {
 
   if (action === 'research') {
     if (!deps.runGrok) throw new Error('Research unavailable');
-    const raw = await deps.runGrok({ query: q });
-    const text = String(raw || '').trim().slice(0, 2000) || 'No findings.';
-    return { summary: text.slice(0, 280), result: { kind: 'research', text } };
+    const huddle = (mission.thread || []).slice(-8).map((x) => `${x.from}→${x.to}: ${x.text}`).join('\n');
+    const lifeName = /flights?|hotels?|money|budget|itinerary|compare|visa|food|stay|tickets?|venue|clerk|timing/i.test(agent.name || '');
+    const task = agent.name === 'Numbers' ? 'trading' : agent.name === 'Tutor' ? 'study' : (lifeName || agent.name === 'Clerk') ? 'life' : 'research';
+    const raw = await deps.runGrok({ query: huddle ? `${q}\n\nHuddle so far:\n${huddle}` : q, task });
+    const text = String(raw || '').trim().slice(0, 3500) || 'No findings.';
+    return { summary: text.slice(0, 600), result: { kind: 'research', text } };
   }
   if (action === 'jobs') {
     if (!deps.findJobs) throw new Error('Jobs unavailable');
@@ -521,7 +528,11 @@ async function executeAgent(agent, deps, mission) {
     if (!deps.composeAndOpenDoc) throw new Error('Docs unavailable');
     const r = await deps.composeAndOpenDoc({ request: q });
     if (!r?.ok) throw new Error(r?.error || 'Doc failed');
-    return { summary: `Document ready${r.path ? ': ' + r.path : ''}`, result: { kind: 'doc', path: r.path, title: r.title } };
+    const body = r.text || r.title || r.path || 'Draft ready';
+    return {
+      summary: r.path ? `Document ready: ${r.path}` : String(body).slice(0, 280),
+      result: { kind: 'doc', path: r.path, title: r.title, text: r.text },
+    };
   }
   if (action === 'draft_email' || action === 'email' || action === 'send_email') {
     // Hybrid: always open a draft; true send still requires user in Mail
@@ -550,6 +561,9 @@ async function executeAgent(agent, deps, mission) {
       return { summary: `Application pack ready: ${r.path}`, result: { kind: 'apply', path: r.path } };
     }
     throw new Error('Apply agent unavailable');
+  }
+  if (action === 'advise') {
+    return { summary: String(q).slice(0, 280), result: { kind: 'advise', text: q } };
   }
   if (deps.planAndRun) {
     const r = await deps.planAndRun({
@@ -602,5 +616,6 @@ module.exports = {
   markScheduleFired,
   shouldSpawnMission,
   speakableStatus,
+  executeAgent,
   RISKY_ACTIONS,
 };

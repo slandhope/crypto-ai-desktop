@@ -12,3 +12,4 @@ dist/
 out/
 *.tmp
 *.temp
+.skip-login-once

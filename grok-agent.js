@@ -3,7 +3,9 @@
  * Keys stay server-side; called from /ai/grok-agent after credits check.
  */
 const GROK_AGENT_MODEL = process.env.GROK_AGENT_MODEL || 'grok-4-3';
+const GROK_VISION_MODEL = process.env.GROK_VISION_MODEL || 'grok-4.7';
 const GROK_API_URL = 'https://api.x.ai/v1/responses';
+const GROK_CHAT_URL = 'https://api.x.ai/v1/chat/completions';
 
 // Facts-only briefs — Asuka (Gemini/Claude) speaks to the user; Grok never "is" Asuka.
 const TASK_PROMPTS = {
@@ -13,6 +15,10 @@ Return a dense FACT BRIEF only — no persona, no greetings, no "Asuka". 2-5 sen
 FACT BRIEF only: catalysts, risks, what CT is saying. Honest, no hype, no persona.`,
   study: `You are a silent study research agent. Accurate, citable facts for the topic.
 Structured notes only — definitions, steps, examples. No chat personality.`,
+  life: `You are a silent errand worker. Use web search. FACT BRIEF only.
+If this is travel: list 3-5 concrete options (flights: airline/stops/typical price/duration; hotels: area/nightly range; budget: cheap vs mid vs splurge; itinerary: day outline).
+Otherwise: 2-4 ranked options with prices, hours, address, phone, links when you have them.
+Never place a call, never complete a purchase, never claim you booked anything. Note uncertainty. No persona.`,
   general: `You are a silent research agent. Use tools as needed. Return a concise FACT BRIEF only — no persona.`,
 };
 
@@ -99,9 +105,18 @@ function shouldUseGrokResearch(text = '') {
     /\b(summarize .{0,40}(online|on the web|from x|from twitter))\b/,
     /\b(why is (?:everyone|ct|twitter).{0,30}(talking|pumping|dumping))\b/,
     /\b(investigate|find out|what happened with)\b/,
-    /\b(compare .{0,30}(online|competitors|market))\b/,
+    /\b(compare .{0,30}(online|competitors|market|prices?))\b/,
     /\b(study research|research (?:this|topic|before))\b/,
     /\b(run the numbers|calculate|spreadsheet|csv)\b/,
+    /\b(look(?:ing)? (?:it |this |that )?up|google|search for)\b/,
+    /\b(cheapest|best price|price check|how much (?:is|does|for))\b/,
+    /\b(where (?:can|should|do) i (?:buy|get|order|book|go|find))\b/,
+    /\b(find (?:me )?(?:a |the )?.{0,24}(?:deal|option|product|place|spot|gym|studio|class|restaurant))\b/,
+    /\b(near(?:by)? me|open now|hours for|reviews (?:of|for))\b/,
+    /\b(book (?:me |a |an )?(?:table|appointment|class|slot|reservation)|make (?:me )?a reservation)\b/,
+    /\b(call (?:them|the|and)|phone (?:them|the)|dial)\b/,
+    /\b(order (?:me |this |it )|buy (?:me |this |it |a )|add to cart|shop for)\b/,
+    /\b(plan (a |the |our )?(trip|travel|vacation|itinerary)|trip to|flights? to)\b/,
   ];
 
   return patterns.some((re) => re.test(low));
@@ -115,12 +130,76 @@ function detectGrokTask(text = '') {
   if (/\b(btc|eth|sol|crypto|coin|token|pump|dump|trade|funding|liquidat)\b/.test(low)) {
     return 'trading';
   }
+  if (/\b(buy|order|shop|cart|amazon|cheapest|price|hours|nearby|near me|book|reservation|appointment|restaurant|studio|call them|phone|trip|travel|flight|hotel|itinerary|vacation)\b/.test(low)) {
+    return 'life';
+  }
   return 'research';
+}
+
+/** Live gym/yoga form — JSON only. Asuka speaks this; Grok is never the girlfriend. */
+async function runGrokVisionCoach({ apiKey, prompt, imageBase64, mediaType = 'image/jpeg' }) {
+  if (!apiKey) throw new Error('grok_unavailable');
+  const b64 = String(imageBase64 || '').replace(/^data:[^;]+;base64,/, '');
+  if (!b64) throw new Error('no_image');
+  const models = [GROK_VISION_MODEL, 'grok-4.7', 'grok-4.3', 'grok-2-vision-1212'].filter((m, i, a) => a.indexOf(m) === i);
+  let lastErr = 'grok_vision_failed';
+
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    try {
+      const res = await fetch(GROK_CHAT_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.15,
+          max_tokens: 700,
+          reasoning_effort: 'none',
+          response_format: { type: 'json_object' },
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: 'data:' + mediaType + ';base64,' + b64 } },
+            ],
+          }],
+        }),
+        signal: controller.signal,
+      });
+      const raw = await res.text();
+      let data;
+      try { data = raw ? JSON.parse(raw) : {}; } catch {
+        lastErr = 'grok_bad_response';
+        continue;
+      }
+      if (!res.ok) {
+        lastErr = data?.error?.message || data?.error || ('HTTP ' + res.status);
+        continue;
+      }
+      const text = extractResponseText(data) || String(data.choices?.[0]?.message?.content || '').trim();
+      if (!text) {
+        lastErr = 'grok_empty_response';
+        continue;
+      }
+      return { text, model };
+    } catch (e) {
+      lastErr = e?.message || lastErr;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(lastErr);
 }
 
 module.exports = {
   runGrokAgent,
+  runGrokVisionCoach,
   shouldUseGrokResearch,
   detectGrokTask,
   GROK_AGENT_MODEL,
+  GROK_VISION_MODEL,
 };

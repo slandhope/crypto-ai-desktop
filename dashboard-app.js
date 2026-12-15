@@ -1275,29 +1275,195 @@ const confWarnings = {
   10: { type: null, msg: '✅ 100% threshold — Almost never trades. Only the highest conviction setups.' }
 }
 
-// Override dot behavior for confidence threshold
-document.querySelector('.trust-dots[data-key="tradeThreshold"]')?.addEventListener('click', (e) => {
-  if (!e.target.classList.contains('trust-dot')) return
-  const container = e.target.closest('.trust-dots')
-  const dots = container.querySelectorAll('.trust-dot')
-  const idx = Array.from(dots).indexOf(e.target) + 1
-  
-  dots.forEach((d, i) => d.classList.toggle('filled', i < idx))
-  container.dataset.val = idx
-  
-  const pct = idx * 10
-  setEl('conf-threshold-val','textContent',`${pct}%`)
-  ipcRenderer.send('set-setting', 'paperTradeThreshold', pct)
-  ipcRenderer.send('set-setting', 'independentScanThreshold', pct)
-  
-  // Update display
-  const mainDisp = document.getElementById('main-threshold-display')
-  if(!mainDisp) return
-  if (mainDisp) mainDisp.textContent = `${pct}%`
+const jellySliders = {}
+let jellyFrame = 0
 
-  const warning = confWarnings[idx]
+function mountJellySlider(id, { value, color, onInput }) {
+  const canvas = document.getElementById(id)
+  if (!canvas || jellySliders[id]) return
+  const st = {
+    canvas, color, onInput,
+    value, target: value,
+    x: null, lag: null, vx: 0,
+    dragging: false, pointer: 0,
+    gpu: null, mode: 'pending',
+  }
+  jellySliders[id] = st
+  mountJellyGpu(st)
+}
+
+async function mountJellyGpu(st) {
+  try {
+    const mod = await import('./jelly-slider/build/jelly-widget.js?v=20261215-gpujelly4')
+    st.gpu = await mod.mountGpuJelly(st.canvas, {
+      value: st.value,
+      color: st.color,
+      onInput: (n, done) => {
+        st.value = n
+        st.target = n
+        st.onInput?.(n, done)
+      },
+    })
+    st.gpu.setValue(st.value)
+    st.mode = 'gpu'
+  } catch (err) {
+    console.warn('jelly slider using canvas fallback', err)
+    bindJellyFallback(st)
+  }
+}
+
+function bindJellyFallback(st) {
+  if (st.mode === '2d') return
+  st.mode = '2d'
+  const canvas = st.canvas
+  function valueFromX(clientX) {
+    const rect = canvas.getBoundingClientRect()
+    const pad = 8
+    const t = (clientX - rect.left - pad) / Math.max(1, rect.width - pad * 2)
+    return Math.max(1, Math.min(100, Math.round(1 + Math.max(0, Math.min(1, t)) * 99)))
+  }
+  function point(e) {
+    st.dragging = true
+    canvas.setPointerCapture?.(e.pointerId)
+    const n = valueFromX(e.clientX)
+    st.target = n
+    st.value = n
+    st.onInput?.(n, false)
+  }
+  canvas.addEventListener('pointerdown', point)
+  canvas.addEventListener('pointermove', (e) => { if (st.dragging) point(e) })
+  canvas.addEventListener('pointerup', (e) => {
+    if (!st.dragging) return
+    st.dragging = false
+    const n = valueFromX(e.clientX)
+    st.target = n
+    st.value = n
+    st.onInput?.(n, true)
+  })
+  canvas.addEventListener('pointercancel', () => { st.dragging = false })
+  if (!jellyFrame) jellyFrame = requestAnimationFrame(drawJellySliders)
+}
+
+function jellySet(id, value) {
+  const st = jellySliders[id]
+  if (!st) return
+  const n = Math.max(1, Math.min(100, Math.round(Number(value))))
+  st.value = n
+  if (st.gpu) st.gpu.setValue(n)
+  else if (!st.dragging) st.target = n
+}
+
+function drawJellySliders() {
+  jellyFrame = requestAnimationFrame(drawJellySliders)
+  for (const st of Object.values(jellySliders)) {
+    if (st.mode !== '2d') continue
+    const canvas = st.canvas
+    const rect = canvas.getBoundingClientRect()
+    const w = Math.max(160, rect.width || 240)
+    const h = 52
+    const dpr = window.devicePixelRatio || 1
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr)
+      canvas.height = Math.round(h * dpr)
+    }
+    const ctx = canvas.getContext('2d')
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    ctx.clearRect(0, 0, w, h)
+    const pad = 8
+    const trackH = 28
+    const span = w - pad * 2
+    const cy = h / 2
+    const knobTarget = pad + ((st.target - 1) / 99) * span
+    if (st.x == null) { st.x = knobTarget; st.lag = knobTarget }
+    st.vx += (knobTarget - st.x) * 0.16
+    st.vx *= 0.58
+    st.x += st.vx
+    st.lag += (st.x - st.lag) * 0.12
+    const stretch = Math.max(-22, Math.min(22, st.vx * 0.7 + (st.x - st.lag) * 0.45))
+
+    ctx.beginPath()
+    jellyRound(ctx, pad, cy - trackH / 2, span, trackH, trackH / 2)
+    const track = ctx.createLinearGradient(0, cy - trackH / 2, 0, cy + trackH / 2)
+    track.addColorStop(0, 'rgba(255,255,255,0.16)')
+    track.addColorStop(0.45, 'rgba(40,40,44,0.92)')
+    track.addColorStop(1, 'rgba(18,18,20,0.95)')
+    ctx.fillStyle = track
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)'
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    const fillW = Math.max(trackH, Math.min(span, st.x - pad + trackH / 2))
+    const fill = ctx.createLinearGradient(pad, 0, pad + fillW, 0)
+    fill.addColorStop(0, hexAlpha(st.color, 0.25))
+    fill.addColorStop(0.72, hexAlpha(st.color, 0.72))
+    fill.addColorStop(1, hexAlpha(st.color, 0.95))
+    ctx.beginPath()
+    jellyRound(ctx, pad, cy - trackH / 2 + 1, fillW, trackH - 2, (trackH - 2) / 2)
+    ctx.fillStyle = fill
+    ctx.shadowColor = hexAlpha(st.color, 0.85)
+    ctx.shadowBlur = 16
+    ctx.fill()
+    ctx.shadowBlur = 0
+
+    const capW = 46 + Math.abs(stretch)
+    const capH = trackH + 6 - Math.min(6, Math.abs(stretch) * 0.2)
+    const capX = Math.max(pad, Math.min(pad + span - capW, st.x - capW / 2))
+    ctx.beginPath()
+    jellyRound(ctx, capX, cy - capH / 2, capW, capH, capH / 2)
+    const cap = ctx.createLinearGradient(capX, cy - capH / 2, capX, cy + capH / 2)
+    cap.addColorStop(0, '#fff6ea')
+    cap.addColorStop(0.22, hexAlpha(st.color, 0.95))
+    cap.addColorStop(1, hexAlpha(st.color, 0.62))
+    ctx.fillStyle = cap
+    ctx.shadowColor = hexAlpha(st.color, 0.9)
+    ctx.shadowBlur = 18
+    ctx.fill()
+    ctx.shadowBlur = 0
+    ctx.strokeStyle = 'rgba(255,255,255,0.65)'
+    ctx.stroke()
+
+    ctx.fillStyle = 'rgba(20,16,12,0.82)'
+    ctx.font = '700 12px -apple-system, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(`${Math.round(st.value)}%`, capX + capW / 2, cy + 0.5)
+  }
+}
+
+function jellyRound(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, h / 2, Math.max(0, w) / 2)
+  ctx.moveTo(x + radius, y)
+  ctx.arcTo(x + w, y, x + w, y + h, radius)
+  ctx.arcTo(x + w, y + h, x, y + h, radius)
+  ctx.arcTo(x, y + h, x, y, radius)
+  ctx.arcTo(x, y, x + w, y, radius)
+  ctx.closePath()
+}
+
+function hexAlpha(hex, a) {
+  const h = String(hex || '#0a84ff').replace('#', '')
+  const n = h.length === 3 ? h.split('').map((c) => c + c).join('') : h
+  const r = parseInt(n.slice(0, 2), 16)
+  const g = parseInt(n.slice(2, 4), 16)
+  const b = parseInt(n.slice(4, 6), 16)
+  return `rgba(${r},${g},${b},${a})`
+}
+
+function applyPaperThreshold(pct) {
+  const n = Math.max(1, Math.min(100, Math.round(Number(pct))))
+  if (!Number.isFinite(n)) return
+  jellySet('conf-jelly', n)
+  setEl('conf-threshold-val', 'textContent', `${n}%`)
+  const input = document.getElementById('conf-threshold-input')
+  if (input) input.value = n
+  ipcRenderer.send('set-setting', 'paperTradeThreshold', n)
+  ipcRenderer.send('set-setting', 'independentScanThreshold', n)
+  const mainDisp = document.getElementById('main-threshold-display')
+  if (mainDisp) mainDisp.textContent = `${n}%`
+  const warning = confWarnings[Math.round(n / 10)]
   const warningEl = document.getElementById('conf-warning')
-  if(!warningEl) return
+  if (!warningEl) return
   if (warning?.msg) {
     warningEl.textContent = warning.msg
     warningEl.className = warning.type === 'warning' ? 'conf-warning-box' : 'conf-notice-box'
@@ -1305,6 +1471,54 @@ document.querySelector('.trust-dots[data-key="tradeThreshold"]')?.addEventListen
   } else {
     warningEl.style.display = 'none'
   }
+}
+
+function applyScalpThreshold(pct) {
+  const n = Math.max(1, Math.min(100, Math.round(Number(pct))))
+  if (!Number.isFinite(n)) return
+  jellySet('scalp-jelly', n)
+  setEl('scalp-threshold-val', 'textContent', `${n}%`)
+  const input = document.getElementById('scalp-threshold-input')
+  if (input) input.value = n
+  const scalpDisp = document.getElementById('scalp-threshold-display')
+  if (scalpDisp) scalpDisp.textContent = `${n}%`
+  ipcRenderer.send('set-setting', 'scalpThreshold', n)
+}
+
+let confJellyTimer = 0
+mountJellySlider('conf-jelly', {
+  value: 65,
+  color: '#0a84ff',
+  onInput: (n, done) => {
+    setEl('conf-threshold-val', 'textContent', `${n}%`)
+    clearTimeout(confJellyTimer)
+    if (done) applyPaperThreshold(n)
+    else confJellyTimer = setTimeout(() => applyPaperThreshold(n), 140)
+  },
+})
+
+document.getElementById('edit-conf-threshold-btn')?.addEventListener('click', () => {
+  const box = document.getElementById('conf-threshold-edit')
+  if (!box) return
+  const open = box.style.display !== 'none'
+  box.style.display = open ? 'none' : 'flex'
+  if (!open) {
+    const cur = parseInt((document.getElementById('conf-threshold-val')?.textContent || '65'), 10)
+    const input = document.getElementById('conf-threshold-input')
+    if (input) { input.value = cur; input.focus() }
+  }
+})
+
+document.getElementById('save-conf-threshold-btn')?.addEventListener('click', () => {
+  const raw = document.getElementById('conf-threshold-input')?.value
+  if (raw === '' || raw == null) return
+  applyPaperThreshold(raw)
+  const box = document.getElementById('conf-threshold-edit')
+  if (box) box.style.display = 'none'
+})
+
+document.getElementById('conf-threshold-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') document.getElementById('save-conf-threshold-btn')?.click()
 })
 
 // Auto/Manual toggle
@@ -1334,13 +1548,10 @@ async function restoreConfidenceSettings() {
     document.getElementById('conf-auto-btn')?.click()
   } else {
     const threshold = settings?.paperTradeThreshold || 60
-    const dotVal = Math.round(threshold / 10)
-    const container = document.querySelector('.trust-dots[data-key="tradeThreshold"]')
-    if (container) {
-      container.dataset.val = dotVal
-      container.querySelectorAll('.trust-dot').forEach((d, i) => d.classList.toggle('filled', i < dotVal))
-      if (document.getElementById('conf-threshold-val')) setEl('conf-threshold-val','textContent',`${threshold}%`)
-    }
+    jellySet('conf-jelly', threshold)
+    if (document.getElementById('conf-threshold-val')) setEl('conf-threshold-val','textContent',`${threshold}%`)
+    const confInput = document.getElementById('conf-threshold-input')
+    if (confInput) confInput.value = threshold
   }
 
   // Restore TP/SL settings
@@ -1407,13 +1618,10 @@ async function restoreConfidenceSettings() {
 
   // Restore scalp threshold
   const scalpThreshold = settings?.scalpThreshold || 45
-  const scalpDotVal = Math.round(scalpThreshold / 10)
-  const scalpContainer = document.querySelector('.trust-dots[data-key="scalpThreshold"]')
-  if (scalpContainer) {
-    scalpContainer.dataset.val = scalpDotVal
-    scalpContainer.querySelectorAll('.trust-dot').forEach((d, i) => d.classList.toggle('filled', i < scalpDotVal))
-    if (document.getElementById('scalp-threshold-val')) setEl('scalp-threshold-val','textContent',`${scalpThreshold}%`)
-  }
+  jellySet('scalp-jelly', scalpThreshold)
+  if (document.getElementById('scalp-threshold-val')) setEl('scalp-threshold-val','textContent',`${scalpThreshold}%`)
+  const scalpInput = document.getElementById('scalp-threshold-input')
+  if (scalpInput) scalpInput.value = scalpThreshold
 
   // Update displays
   const mainDisp = document.getElementById('main-threshold-display')
@@ -2107,20 +2315,40 @@ document.querySelectorAll('.scalp-max-btn').forEach(btn => {
 
 // scalp-max handled above
 
-// Scalp threshold dots
-document.querySelector('.trust-dots[data-key="scalpThreshold"]')?.addEventListener('click', (e) => {
-  if (!e.target.classList.contains('trust-dot')) return
-  const container = e.target.closest('.trust-dots')
-  const dots = container.querySelectorAll('.trust-dot')
-  const idx = Array.from(dots).indexOf(e.target) + 1
-  dots.forEach((d, i) => d.classList.toggle('filled', i < idx))
-  container.dataset.val = idx
-  const pct = idx * 10
-  if (document.getElementById('scalp-threshold-val')) setEl('scalp-threshold-val','textContent',`${pct}%`)
-  const scalpDisp = document.getElementById('scalp-threshold-display')
-  if(!scalpDisp) return
-  if (scalpDisp) scalpDisp.textContent = `${pct}%`
-  ipcRenderer.send('set-setting', 'scalpThreshold', pct)
+let scalpJellyTimer = 0
+mountJellySlider('scalp-jelly', {
+  value: 50,
+  color: '#fbbf24',
+  onInput: (n, done) => {
+    setEl('scalp-threshold-val', 'textContent', `${n}%`)
+    clearTimeout(scalpJellyTimer)
+    if (done) applyScalpThreshold(n)
+    else scalpJellyTimer = setTimeout(() => applyScalpThreshold(n), 140)
+  },
+})
+
+document.getElementById('edit-scalp-threshold-btn')?.addEventListener('click', () => {
+  const box = document.getElementById('scalp-threshold-edit')
+  if (!box) return
+  const open = box.style.display !== 'none'
+  box.style.display = open ? 'none' : 'flex'
+  if (!open) {
+    const cur = parseInt((document.getElementById('scalp-threshold-val')?.textContent || '50'), 10)
+    const input = document.getElementById('scalp-threshold-input')
+    if (input) { input.value = cur; input.focus() }
+  }
+})
+
+document.getElementById('save-scalp-threshold-btn')?.addEventListener('click', () => {
+  const raw = document.getElementById('scalp-threshold-input')?.value
+  if (raw === '' || raw == null) return
+  applyScalpThreshold(raw)
+  const box = document.getElementById('scalp-threshold-edit')
+  if (box) box.style.display = 'none'
+})
+
+document.getElementById('scalp-threshold-input')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') document.getElementById('save-scalp-threshold-btn')?.click()
 })
 
 // Coin selector
@@ -3736,6 +3964,20 @@ function renderLikeness(L) {
     if (L.style.summary) bits.push(L.style.summary)
   } else bits.push('No chats imported yet')
   _likenessStatus(bits.join(' · '))
+  const facts = (L.style && L.style.facts) || []
+  const box = document.getElementById('likeness-facts')
+  if (box) {
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]))
+    box.innerHTML = facts.map((f, i) =>
+      `<div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:4px 0;"><span>${esc(f)}</span><button type="button" data-rm-fact="${i}" class="likeness-rm-fact" style="border:0;background:transparent;color:var(--text2);cursor:pointer;">×</button></div>`
+    ).join('')
+    box.querySelectorAll('.likeness-rm-fact').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const r = await ipcRenderer.invoke('likeness-memory-edit', { removeFact: Number(b.dataset.rmFact) }).catch(() => null)
+        if (r?.ok) renderLikeness(r.likeness)
+      })
+    })
+  }
 }
 async function refreshLikeness() {
   const r = await ipcRenderer.invoke('likeness-get').catch(() => null)
@@ -3789,6 +4031,21 @@ document.getElementById('likeness-chat-btn')?.addEventListener('click', async fu
     _likenessStatus(`Found ${r.total} messages. Pick whose style to learn.`)
   } catch (e) { _likenessStatus(e.message || 'Import failed') }
   this.disabled = false
+})
+document.getElementById('likeness-fact-in')?.addEventListener('keydown', async (e) => {
+  if (e.key !== 'Enter') return
+  const v = e.target.value.trim()
+  if (v.length < 4) return
+  e.target.value = ''
+  const r = await ipcRenderer.invoke('likeness-memory-edit', { addFact: v }).catch(() => null)
+  if (r?.ok) renderLikeness(r.likeness)
+})
+document.getElementById('likeness-pair-btn')?.addEventListener('click', async () => {
+  const code = (document.getElementById('likeness-pair-code')?.value || '').trim()
+  if (code.length < 4) { _likenessStatus('Type the 6-letter code from the phone'); return }
+  _likenessStatus('Linking phone…')
+  const r = await ipcRenderer.invoke('auth-pair-phone', code).catch((e) => ({ ok: false, error: e.message }))
+  _likenessStatus(r?.ok ? 'Phone linked. Same Mac account.' : (r?.error || r?.message || 'Could not link'))
 })
 document.getElementById('likeness-clear')?.addEventListener('click', async () => {
   const r = await ipcRenderer.invoke('likeness-clear').catch(() => null)
@@ -6887,21 +7144,47 @@ window.dashAppFinishBoot = dashAppFinishBoot
     confirmed: 'var(--green)', skipped: 'var(--text3)'
   })[st] || 'var(--text2)'
 
+  function workerLabel(st) {
+    if (st === 'running') return 'searching…'
+    if (st === 'queued') return 'waiting'
+    if (st === 'done') return 'done'
+    if (st === 'failed') return 'stuck'
+    if (st === 'awaiting_confirm') return 'needs you'
+    return st || ''
+  }
+
   function renderAgents(m) {
     const agents = m.agents || []
     if (!agents.length) return ''
     return `<div style="margin-top:10px;display:flex;flex-direction:column;gap:6px;">` +
       agents.map(a => {
         const st = a.status || 'queued'
-        return `<div style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--bg2);">
+        const live = st === 'running'
+        return `<div style="display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border-radius:10px;border:1px solid ${live ? 'var(--accent)' : 'var(--border)'};background:${live ? 'rgba(108,92,231,.1)' : 'var(--bg2)'};">
+          <div style="width:8px;height:8px;border-radius:99px;margin-top:4px;flex-shrink:0;background:${statusColor(st)};${live ? 'animation:huddlePulse 1s ease-in-out infinite;' : ''}"></div>
           <div style="flex:1;min-width:0;">
             <div style="font-size:11px;font-weight:700;">${esc(a.name || a.action)}</div>
-            <div style="font-size:10px;color:var(--text3);margin-top:2px;line-height:1.35;">${esc(a.query || '').slice(0, 120)}</div>
-            ${a.summary ? `<div style="font-size:10px;color:var(--text2);margin-top:4px;">${esc(a.summary).slice(0, 180)}</div>` : ''}
+            <div style="font-size:10px;color:var(--text3);margin-top:2px;line-height:1.35;">${esc(live ? (a.query || 'working') : (a.summary || a.query || '')).slice(0, 140)}</div>
           </div>
-          <div style="font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:${statusColor(st)};white-space:nowrap;">${esc(st)}</div>
+          <div style="font-size:9px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:${statusColor(st)};white-space:nowrap;">${esc(workerLabel(st))}</div>
         </div>`
       }).join('') + `</div>`
+  }
+
+  function renderHuddle(m) {
+    const thread = m.thread || []
+    if (!thread.length) return ''
+    const rows = thread.slice(-14).map((msg) => {
+      const mine = msg.from === 'Lead'
+      return `<div style="display:flex;flex-direction:column;align-items:${mine ? 'flex-start' : 'stretch'};gap:2px;">
+        <div style="font-size:9px;font-weight:700;color:var(--text3);letter-spacing:.04em;text-transform:uppercase;">${esc(msg.from)} → ${esc(msg.to)}</div>
+        <div style="padding:8px 10px;border-radius:12px;background:${mine ? 'rgba(108,92,231,.12)' : 'var(--bg2)'};border:1px solid var(--border);font-size:11px;line-height:1.4;color:var(--text);">${esc(msg.text).slice(0, 420)}</div>
+      </div>`
+    }).join('')
+    return `<div style="margin-top:10px;padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--bg);display:flex;flex-direction:column;gap:8px;">
+      <div style="font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--text3);">Huddle</div>
+      ${rows}
+    </div>`
   }
 
   function renderMissionCard(m) {
@@ -6921,7 +7204,12 @@ window.dashAppFinishBoot = dashAppFinishBoot
       </div>
       ${(m.status === 'running' || m.status === 'planning' || m.status === 'queued') ? `<div style="height:4px;background:var(--bg3);border-radius:99px;margin-top:10px;overflow:hidden;"><div style="height:100%;width:${pct}%;background:var(--accent);border-radius:99px;transition:width .3s;"></div></div>` : ''}
       ${renderAgents(m)}
-      ${summary ? `<div style="font-size:11px;color:var(--text2);margin-top:8px;line-height:1.45;white-space:pre-wrap;">${esc(summary).slice(0, 500)}</div>` : ''}
+      ${renderHuddle(m)}
+      ${m.share ? `<div style="margin-top:10px;padding:10px;border-radius:12px;border:1px solid var(--border);background:var(--bg2);">
+        <div style="font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--text3);margin-bottom:6px;">Pack for you</div>
+        <div style="font-size:12px;color:var(--text);line-height:1.5;white-space:pre-wrap;">${esc(m.share).slice(0, 2200)}</div>
+      </div>` : ''}
+      ${!m.share && summary ? `<div style="font-size:11px;color:var(--text2);margin-top:8px;line-height:1.45;white-space:pre-wrap;">${esc(summary).slice(0, 500)}</div>` : ''}
       ${needsConfirm ? `<div style="margin-top:10px;padding:10px;border-radius:10px;background:rgba(255,159,10,.12);border:1px solid rgba(255,159,10,.35);">
         <div style="font-size:11px;font-weight:700;color:#ff9f0a;margin-bottom:6px;">Needs your confirm</div>
         <div style="font-size:11px;color:var(--text2);line-height:1.4;margin-bottom:8px;">${esc(m.pendingConfirm.prompt || 'Continue?')}</div>
